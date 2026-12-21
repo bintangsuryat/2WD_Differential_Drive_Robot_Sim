@@ -12,6 +12,9 @@ export interface RobotVisualHandles {
   rightEncoder: THREE.Mesh;
   l298nLedA: THREE.MeshBasicMaterial;
   l298nLedB: THREE.MeshBasicMaterial;
+  nanoLedL: THREE.MeshBasicMaterial;
+  nanoLedTx: THREE.MeshBasicMaterial;
+  nanoLedRx: THREE.MeshBasicMaterial;
   // Floating learning mode vectors & wheel rotation arcs
   floatingGroup: THREE.Group;
   leftSpinArcFwd: THREE.Group;
@@ -415,6 +418,179 @@ function createL298NModule(
 }
 
 /**
+ * Builds a detailed Arduino Nano (ATmega328P) board (45mm x 18mm -> 0.45 x 0.18 scene units)
+ * oriented sideways along Z so its 15-pin digital row faces the L298N logic header directly.
+ */
+function createArduinoNanoModule(
+  pcbTealMat: THREE.Material,
+  darkChipMat: THREE.Material,
+  silverMat: THREE.Material,
+  goldMat: THREE.Material,
+  whiteButtonMat: THREE.Material,
+): {
+  group: THREE.Group;
+  ledL: THREE.MeshBasicMaterial;
+  ledTx: THREE.MeshBasicMaterial;
+  ledRx: THREE.MeshBasicMaterial;
+} {
+  const g = new THREE.Group();
+
+  // Classic Arduino teal PCB (width X = 0.19, length Z = 0.46)
+  const pcb = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.018, 0.46), pcbTealMat);
+  pcb.castShadow = true;
+  pcb.receiveShadow = true;
+  g.add(pcb);
+
+  // Subtle white silkscreen edge strip along both pin rows
+  const silkMat = new THREE.MeshBasicMaterial({ color: 0xdbeafe, transparent: true, opacity: 0.6 });
+  for (const sx of [-0.072, 0.072]) {
+    const silk = new THREE.Mesh(new THREE.BoxGeometry(0.01, 0.002, 0.4), silkMat);
+    silk.position.set(sx, 0.01, 0.01);
+    g.add(silk);
+  }
+
+  // Dual 15-pin male header strips + underlying female socket blocks
+  const socketRailGeo = new THREE.BoxGeometry(0.026, 0.044, 0.39);
+  const pinGeo = new THREE.CylinderGeometry(0.005, 0.005, 0.022, 6);
+  for (const sx of [-0.076, 0.076]) {
+    const rail = new THREE.Mesh(socketRailGeo, darkChipMat);
+    rail.position.set(sx, -0.025, 0.01);
+    rail.castShadow = true;
+    g.add(rail);
+
+    for (let i = 0; i < 15; i++) {
+      const pz = -0.165 + i * 0.025;
+      const pin = new THREE.Mesh(pinGeo, goldMat);
+      pin.position.set(sx, 0.016, pz);
+      g.add(pin);
+    }
+  }
+
+  // Mini-USB Type-B receptacle protruding cleanly from the -Z end
+  const usbShell = new THREE.Mesh(new THREE.BoxGeometry(0.092, 0.048, 0.092), silverMat);
+  usbShell.position.set(0, 0.028, -0.205);
+  usbShell.castShadow = true;
+  g.add(usbShell);
+
+  const usbCavity = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.028, 0.014), darkChipMat);
+  usbCavity.position.set(0, 0.028, -0.248);
+  g.add(usbCavity);
+
+  // ATmega328P TQFP-32 Microcontroller rotated 45° at center
+  const leadFrame = new THREE.Mesh(new THREE.BoxGeometry(0.098, 0.008, 0.098), silverMat);
+  leadFrame.position.set(0, 0.012, 0.015);
+  leadFrame.rotation.y = Math.PI / 4;
+  g.add(leadFrame);
+
+  const mcu = new THREE.Mesh(new THREE.BoxGeometry(0.076, 0.016, 0.076), darkChipMat);
+  mcu.position.set(0, 0.018, 0.015);
+  mcu.rotation.y = Math.PI / 4;
+  mcu.castShadow = true;
+  g.add(mcu);
+
+  // Tactile RESET push-button
+  const rstBase = new THREE.Mesh(new THREE.BoxGeometry(0.046, 0.016, 0.036), silverMat);
+  rstBase.position.set(0, 0.016, 0.125);
+  g.add(rstBase);
+
+  const rstCap = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.016, 12), whiteButtonMat);
+  rstCap.position.set(0, 0.028, 0.125);
+  g.add(rstCap);
+
+  // 16MHz silver crystal resonator
+  const crystal = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.014, 0.022), silverMat);
+  crystal.position.set(-0.025, 0.015, -0.078);
+  g.add(crystal);
+
+  // ICSP 2x3 programming header pins at the +Z end
+  for (let r = 0; r < 2; r++) {
+    for (let c = -1; c <= 1; c++) {
+      const icspPin = new THREE.Mesh(pinGeo, goldMat);
+      icspPin.position.set(c * 0.024, 0.019, 0.18 + r * 0.024);
+      g.add(icspPin);
+    }
+  }
+
+  // 4 SMD Status LEDs: PWR (green static), TX (amber), RX (cyan), L / D13 (yellow)
+  const smdGeo = new THREE.BoxGeometry(0.014, 0.008, 0.018);
+  const pwrLed = new THREE.Mesh(smdGeo, new THREE.MeshBasicMaterial({ color: 0x10b981 }));
+  pwrLed.position.set(-0.036, 0.013, -0.13);
+  g.add(pwrLed);
+
+  const ledL = new THREE.MeshBasicMaterial({ color: 0x334155 });
+  const lMesh = new THREE.Mesh(smdGeo, ledL);
+  lMesh.position.set(-0.012, 0.013, -0.13);
+  g.add(lMesh);
+
+  const ledTx = new THREE.MeshBasicMaterial({ color: 0x334155 });
+  const txMesh = new THREE.Mesh(smdGeo, ledTx);
+  txMesh.position.set(0.012, 0.013, -0.13);
+  g.add(txMesh);
+
+  const ledRx = new THREE.MeshBasicMaterial({ color: 0x334155 });
+  const rxMesh = new THREE.Mesh(smdGeo, ledRx);
+  rxMesh.position.set(0.036, 0.013, -0.13);
+  g.add(rxMesh);
+
+  return { group: g, ledL, ledTx, ledRx };
+}
+
+/**
+ * Adds 6 realistic arched Dupont jumper wires linking Arduino Nano D5-D10 to L298N ENA,IN1-IN4,ENB.
+ */
+function createJumperHarness(
+  nanoX: number,
+  nanoY: number,
+  l298nHeaderX: number,
+  l298nHeaderY: number,
+): { group: THREE.Group; disposables: Array<{ dispose: () => void }> } {
+  const g = new THREE.Group();
+  const disposables: Array<{ dispose: () => void }> = [];
+
+  // [nanoZ, l298nZ, hexColor, archHeight]
+  const wires: Array<[number, number, number, number]> = [
+    [-0.105, -0.092, 0xf97316, 0.095], // D5 -> ENA (Orange PWM)
+    [-0.06, -0.055, 0xeab308, 0.08],   // D7 -> IN1 (Yellow)
+    [-0.015, -0.018, 0x22c55e, 0.072], // D8 -> IN2 (Green)
+    [0.03, 0.018, 0x3b82f6, 0.072],    // D9 -> IN3 (Blue)
+    [0.075, 0.055, 0xa855f7, 0.08],    // D10 -> IN4 (Purple)
+    [0.12, 0.092, 0x22d3ee, 0.095],    // D6 -> ENB (Cyan PWM)
+  ];
+
+  const dupontHousingGeo = new THREE.BoxGeometry(0.022, 0.036, 0.02);
+  const dupontMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.7 });
+  disposables.push(dupontHousingGeo, dupontMat);
+
+  for (const [nz, lz, colorHex, arch] of wires) {
+    const start = new THREE.Vector3(nanoX, nanoY + 0.028, nz);
+    const mid = new THREE.Vector3(
+      (nanoX + l298nHeaderX) * 0.5,
+      Math.max(nanoY, l298nHeaderY) + arch,
+      (nz + lz) * 0.5,
+    );
+    const end = new THREE.Vector3(l298nHeaderX, l298nHeaderY + 0.026, lz);
+    const curve = new THREE.CatmullRomCurve3([start, mid, end]);
+    const tubeGeo = new THREE.TubeGeometry(curve, 14, 0.0085, 6, false);
+    const wireMat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.45, metalness: 0.05 });
+    disposables.push(tubeGeo, wireMat);
+
+    const mesh = new THREE.Mesh(tubeGeo, wireMat);
+    mesh.castShadow = true;
+    g.add(mesh);
+
+    const plugA = new THREE.Mesh(dupontHousingGeo, dupontMat);
+    plugA.position.set(nanoX, nanoY + 0.014, nz);
+    g.add(plugA);
+
+    const plugB = new THREE.Mesh(dupontHousingGeo, dupontMat);
+    plugB.position.set(l298nHeaderX, l298nHeaderY + 0.014, lz);
+    g.add(plugB);
+  }
+
+  return { group: g, disposables };
+}
+
+/**
  * Builds an HC-SR04 Ultrasonic Sensor (matching image_5521f042.png).
  */
 function createHCSR04Module(
@@ -694,6 +870,29 @@ export function buildRobotModel(maxAnisotropy: number): RobotVisualHandles {
     bodyGroup.add(p);
   }
 
+  // 4b. Arduino Nano (ATmega328P) Microcontroller mounted ahead of L298N + Dupont jumper wires
+  const nanoTealMat = track(
+    new THREE.MeshStandardMaterial({ color: 0x007b82, roughness: 0.34, metalness: 0.14 }),
+  );
+  const arduinoNano = createArduinoNanoModule(
+    nanoTealMat,
+    darkPlasticMat,
+    steelMat,
+    brassMat,
+    nylonStandoffMat,
+  );
+  arduinoNano.group.position.set(0.24, 0.722, 0);
+  bodyGroup.add(arduinoNano.group);
+
+  const jumperHarness = createJumperHarness(
+    0.24 - 0.076, // Arduino Nano rear digital pin row (D5-D10)
+    0.73,
+    -0.28 + 0.19, // L298N front logic pin header (ENA, IN1..IN4, ENB)
+    0.74,
+  );
+  jumperHarness.disposables.forEach((d) => disposables.push(d));
+  bodyGroup.add(jumperHarness.group);
+
   // 5. 3x HC-SR04 Ultrasonic Sensors on Front Top Deck (Left +45°, Front 0°, Right -45°)
   const sensorGroup = new THREE.Group();
   bodyGroup.add(sensorGroup);
@@ -708,13 +907,13 @@ export function buildRobotModel(maxAnisotropy: number): RobotVisualHandles {
     sensorGroup.add(sensor);
   }
 
-  // Forward heading indicator arrow etched on front top deck
+  // Forward heading indicator arrow etched on front top deck (clear of Arduino Nano)
   const fwdArrow = new THREE.Mesh(
     new THREE.ConeGeometry(0.055, 0.13, 3),
     new THREE.MeshBasicMaterial({ color: 0x10b981 }),
   );
   fwdArrow.rotation.z = -Math.PI / 2;
-  fwdArrow.position.set(0.45, 0.68, 0);
+  fwdArrow.position.set(0.56, 0.68, 0);
   bodyGroup.add(fwdArrow);
 
   // 6. Floating Learning Mode Overlay Group (wheel spin arcs + velocity vectors)
@@ -802,6 +1001,9 @@ export function buildRobotModel(maxAnisotropy: number): RobotVisualHandles {
     rightEncoder: rightMotor.encoderDisc,
     l298nLedA: l298n.ledA,
     l298nLedB: l298n.ledB,
+    nanoLedL: arduinoNano.ledL,
+    nanoLedTx: arduinoNano.ledTx,
+    nanoLedRx: arduinoNano.ledRx,
     floatingGroup,
     leftSpinArcFwd,
     leftSpinArcRev,

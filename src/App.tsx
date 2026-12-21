@@ -1,7 +1,8 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Box,
   Compass,
+  Cpu,
   Eraser,
   Eye,
   EyeOff,
@@ -10,10 +11,28 @@ import {
   RotateCcw,
   Video,
 } from 'lucide-react';
+import { ArduinoIdePanel } from './components/ArduinoIdePanel';
 import { ControlPanel } from './components/ControlPanel';
 import { TelemetryPanel } from './components/TelemetryPanel';
 import { ViewCube } from './components/ViewCube';
 import { WaypointToolbar } from './components/WaypointToolbar';
+import {
+  compileArduinoSketch,
+  createArduinoRuntime,
+  type ArduinoRuntime,
+  type CompileDiagnostic,
+} from './sim/arduinoEngine';
+import { ARDUINO_SKETCH_PRESETS } from './sim/arduinoSketches';
+import {
+  MAX_SAVED_SKETCHES,
+  loadUserSketches,
+  persistUserSketches,
+  removeUserSketch,
+  sanitizeInoFilename,
+  saveAsUserSketch,
+  upsertUserSketch,
+  type SavedSketchFile,
+} from './sim/sketchStorage';
 import { DEFAULT_ARENA_OBSTACLES, DEFAULT_WALL_FOLLOWER_CONFIG } from './sim/sensors';
 import type {
   ControlMode,
@@ -23,7 +42,12 @@ import type {
   WallFollowerConfig,
   Waypoint,
 } from './sim/types';
-import { RobotStage, type SimulationCommandRef, type StageActions } from './three/RobotStage';
+import {
+  RobotStage,
+  type ArduinoUiStatus,
+  type SimulationCommandRef,
+  type StageActions,
+} from './three/RobotStage';
 
 const INITIAL_TELEMETRY: RobotTelemetry = {
   pose: { x: 0, y: 0, theta: 0 },
@@ -93,6 +117,47 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<RobotTelemetry>(INITIAL_TELEMETRY);
   const [samples, setSamples] = useState<TelemetrySample[]>([]);
 
+  // Arduino Nano IDE & RnD mode state (default: clean built-in '0. Sketch Kosong' template)
+  const defaultPreset =
+    ARDUINO_SKETCH_PRESETS.find((p) => p.id === 'blank_l298n') ?? ARDUINO_SKETCH_PRESETS[0];
+
+  const [savedSketches, setSavedSketches] = useState<SavedSketchFile[]>(() => loadUserSketches());
+  const [arduinoOpen, setArduinoOpen] = useState(true);
+  const [arduinoPinned, setArduinoPinned] = useState(true);
+  const [arduinoPresetId, setArduinoPresetId] = useState(defaultPreset.id);
+  const [arduinoCode, setArduinoCode] = useState(defaultPreset.code);
+  const [arduinoFilename, setArduinoFilename] = useState(defaultPreset.filename);
+  const [savedArduinoCode, setSavedArduinoCode] = useState(defaultPreset.code);
+  const [savedArduinoFilename, setSavedArduinoFilename] = useState(defaultPreset.filename);
+  const [arduinoSavedNotice, setArduinoSavedNotice] = useState(false);
+  const [arduinoRunning, setArduinoRunning] = useState(false);
+  const [arduinoHasUploaded, setArduinoHasUploaded] = useState(false);
+  const [arduinoUploading, setArduinoUploading] = useState(false);
+  const [arduinoCompileLogs, setArduinoCompileLogs] = useState<string[]>([
+    'Arduino Nano (ATmega328P) ready on COM3.',
+    `Loaded default template: ${defaultPreset.filename}.`,
+    'Click filename to rename, Save to add to list, or .ino to download.',
+  ]);
+  const [arduinoCompileOk, setArduinoCompileOk] = useState<boolean | null>(null);
+  const [arduinoDiagnostics, setArduinoDiagnostics] = useState<CompileDiagnostic[]>([]);
+  const [arduinoStatus, setArduinoStatus] = useState<ArduinoUiStatus | null>(null);
+
+  const arduinoRuntimeRef = useRef<ArduinoRuntime | null>(null);
+  const prevControlModeRef = useRef<Exclude<ControlMode, 'rnd'>>('joystick');
+  const uploadTimerRef = useRef<number | null>(null);
+  const savedNoticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (uploadTimerRef.current !== null) {
+        window.clearTimeout(uploadTimerRef.current);
+      }
+      if (savedNoticeTimerRef.current !== null) {
+        window.clearTimeout(savedNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
   const cubeElementsRef = useRef<Set<HTMLDivElement>>(new Set());
   const handleCubeRef = useCallback((el: HTMLDivElement | null) => {
     for (const node of cubeElementsRef.current) {
@@ -123,6 +188,8 @@ export default function App() {
     obstacles: DEFAULT_ARENA_OBSTACLES,
     wallFollower: DEFAULT_WALL_FOLLOWER_CONFIG,
     autoOrbit: false,
+    arduinoRuntime: null,
+    arduinoRunning: false,
   });
 
   // Sync reactive UI state to mutable simulation ref
@@ -142,6 +209,8 @@ export default function App() {
   simRef.current.placingWaypoint = placingWaypoint;
   simRef.current.wallFollower = wallFollowerConfig;
   simRef.current.autoOrbit = autoOrbit;
+  simRef.current.arduinoRuntime = arduinoRuntimeRef.current;
+  simRef.current.arduinoRunning = arduinoRunning;
 
   const handleTelemetry = useCallback((nextTelemetry: RobotTelemetry, sample: TelemetrySample | null) => {
     setTelemetry(nextTelemetry);
@@ -242,9 +311,322 @@ export default function App() {
     }
   };
 
+  const handleToggleRnd = () => {
+    if (controlMode === 'rnd') {
+      setControlMode(prevControlModeRef.current);
+      setArduinoRunning(false);
+    } else {
+      prevControlModeRef.current = controlMode;
+      setControlMode('rnd');
+      setWaypointRunning(false);
+      setPlacingWaypoint(false);
+      setArduinoOpen(true);
+      if (window.innerWidth < 768) {
+        setTelemetryOpen(false);
+      }
+    }
+  };
+
+  const handleVerifyArduino = () => {
+    const compiled = compileArduinoSketch(arduinoCode);
+    setArduinoCompileOk(compiled.ok);
+    setArduinoCompileLogs(compiled.compileLog);
+    setArduinoDiagnostics(compiled.diagnostics);
+  };
+
+  const handleUploadArduino = () => {
+    if (uploadTimerRef.current !== null) {
+      window.clearTimeout(uploadTimerRef.current);
+      uploadTimerRef.current = null;
+    }
+
+    const compiled = compileArduinoSketch(arduinoCode);
+    setArduinoCompileOk(compiled.ok);
+    setArduinoDiagnostics(compiled.diagnostics);
+
+    if (!compiled.ok) {
+      setArduinoCompileLogs(compiled.compileLog);
+      setArduinoRunning(false);
+      setArduinoUploading(false);
+      return;
+    }
+
+    setArduinoUploading(true);
+    setArduinoRunning(false);
+    simRef.current.arduinoRunning = false;
+    setArduinoCompileLogs([
+      ...compiled.compileLog,
+      'avrdude: uploading to Arduino Nano (ATmega328P) on COM3...',
+    ]);
+
+    uploadTimerRef.current = window.setTimeout(() => {
+      uploadTimerRef.current = null;
+      const runtime = createArduinoRuntime(compiled);
+      arduinoRuntimeRef.current = runtime;
+      simRef.current.arduinoRuntime = runtime;
+      setArduinoHasUploaded(true);
+      setArduinoUploading(false);
+      setArduinoRunning(true);
+      simRef.current.arduinoRunning = true;
+      setArduinoStatus({
+        phase: runtime.phase,
+        elapsedMs: 0,
+        activeLine: runtime.activeLine,
+        pins: {
+          modes: { ...runtime.pins.modes },
+          digital: { ...runtime.pins.digital },
+          pwm: { ...runtime.pins.pwm },
+        },
+        serialLog: [],
+        serialSeq: 0,
+        runtimeError: null,
+      });
+      setArduinoCompileLogs([
+        ...compiled.compileLog,
+        'avrdude: writing flash (100%)...',
+        'avrdude done.  Thank you.  Done uploading.',
+      ]);
+    }, 380);
+  };
+
+  const handleToggleArduinoPlay = () => {
+    if (!arduinoHasUploaded || !arduinoRuntimeRef.current) return;
+    if (arduinoRuntimeRef.current.phase === 'error' || arduinoRuntimeRef.current.phase === 'stopped') {
+      const fresh = createArduinoRuntime(arduinoRuntimeRef.current.program);
+      arduinoRuntimeRef.current = fresh;
+      simRef.current.arduinoRuntime = fresh;
+    }
+    setArduinoRunning((prev) => !prev);
+  };
+
+  const handleStopResetArduino = () => {
+    if (uploadTimerRef.current !== null) {
+      window.clearTimeout(uploadTimerRef.current);
+      uploadTimerRef.current = null;
+      setArduinoUploading(false);
+    }
+    setArduinoRunning(false);
+    simRef.current.arduinoRunning = false;
+    if (arduinoRuntimeRef.current) {
+      const fresh = createArduinoRuntime(arduinoRuntimeRef.current.program);
+      arduinoRuntimeRef.current = fresh;
+      simRef.current.arduinoRuntime = fresh;
+      setArduinoStatus({
+        phase: 'idle',
+        elapsedMs: 0,
+        activeLine: fresh.activeLine,
+        pins: {
+          modes: { ...fresh.pins.modes },
+          digital: { ...fresh.pins.digital },
+          pwm: { ...fresh.pins.pwm },
+        },
+        serialLog: [],
+        serialSeq: 0,
+        runtimeError: null,
+      });
+    }
+  };
+
+  const handleSelectArduinoPreset = (presetId: string) => {
+    if (uploadTimerRef.current !== null) {
+      window.clearTimeout(uploadTimerRef.current);
+      uploadTimerRef.current = null;
+      setArduinoUploading(false);
+    }
+
+    const savedMatch = savedSketches.find((s) => s.id === presetId);
+    if (savedMatch) {
+      setArduinoPresetId(savedMatch.id);
+      setArduinoCode(savedMatch.code);
+      setSavedArduinoCode(savedMatch.code);
+      setArduinoFilename(savedMatch.filename);
+      setSavedArduinoFilename(savedMatch.filename);
+      setArduinoSavedNotice(false);
+      setArduinoDiagnostics([]);
+      setArduinoCompileOk(null);
+      setArduinoRunning(false);
+      setArduinoHasUploaded(false);
+      simRef.current.arduinoRunning = false;
+      setArduinoCompileLogs([
+        `Loaded saved file: ${savedMatch.filename}`,
+        'Edit, rename, Save, download (.ino), Delete, or Upload (→) to run.',
+      ]);
+      return;
+    }
+
+    const preset = ARDUINO_SKETCH_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setArduinoPresetId(preset.id);
+    setArduinoCode(preset.code);
+    setSavedArduinoCode(preset.code);
+    setArduinoFilename(preset.filename);
+    setSavedArduinoFilename(preset.filename);
+    setArduinoSavedNotice(false);
+    setArduinoDiagnostics([]);
+    setArduinoCompileOk(null);
+    setArduinoRunning(false);
+    setArduinoHasUploaded(false);
+    simRef.current.arduinoRunning = false;
+    setArduinoCompileLogs([
+      `Loaded template: ${preset.filename}`,
+      preset.description,
+      'Saving creates a copy in File Tersimpan so templates stay clean.',
+    ]);
+  };
+
+  const handleRenameArduinoFilename = (rawName: string) => {
+    const clean = sanitizeInoFilename(rawName, arduinoFilename);
+    setArduinoFilename(clean);
+    setArduinoSavedNotice(false);
+    setArduinoCompileLogs((prev) => [
+      ...prev.slice(-8),
+      `Renamed active sketch to ${clean} (click Save to keep in list).`,
+    ]);
+  };
+
+  const handleSaveArduino = () => {
+    const { sketches: nextList, saved, created, limitReached } = upsertUserSketch(
+      savedSketches,
+      arduinoFilename,
+      arduinoCode,
+    );
+    if (limitReached || !saved) {
+      setArduinoCompileLogs((prev) => [
+        ...prev.slice(-8),
+        `Maksimal ${MAX_SAVED_SKETCHES} file tersimpan (${savedSketches.length}/${MAX_SAVED_SKETCHES}). Hapus salah satu file di dropdown terlebih dahulu atau pakai nama file yang sudah ada untuk menimpa.`,
+      ]);
+      return;
+    }
+    const ok = persistUserSketches(nextList);
+    if (!ok) {
+      setArduinoCompileLogs((prev) => [
+        ...prev.slice(-8),
+        'Failed to save sketch to browser storage.',
+      ]);
+      return;
+    }
+    setSavedSketches(nextList);
+    setArduinoPresetId(saved.id);
+    setArduinoFilename(saved.filename);
+    setSavedArduinoFilename(saved.filename);
+    setSavedArduinoCode(saved.code);
+    setArduinoSavedNotice(true);
+    if (savedNoticeTimerRef.current !== null) {
+      window.clearTimeout(savedNoticeTimerRef.current);
+    }
+    savedNoticeTimerRef.current = window.setTimeout(() => {
+      savedNoticeTimerRef.current = null;
+      setArduinoSavedNotice(false);
+    }, 1800);
+    setArduinoCompileLogs((prev) => [
+      ...prev.slice(-8),
+      created
+        ? `Saved new file ${saved.filename} (${nextList.length}/${MAX_SAVED_SKETCHES}) to File Tersimpan.`
+        : `Overwrote ${saved.filename} (${nextList.length}/${MAX_SAVED_SKETCHES}) in File Tersimpan.`,
+    ]);
+  };
+
+  const handleSaveAsArduino = () => {
+    const { sketches: nextList, saved, limitReached } = saveAsUserSketch(
+      savedSketches,
+      arduinoFilename,
+      arduinoCode,
+    );
+    if (limitReached || !saved) {
+      setArduinoCompileLogs((prev) => [
+        ...prev.slice(-8),
+        `Maksimal ${MAX_SAVED_SKETCHES} file tersimpan (${savedSketches.length}/${MAX_SAVED_SKETCHES}). Hapus salah satu file di dropdown terlebih dahulu untuk Save As.`,
+      ]);
+      return;
+    }
+    const ok = persistUserSketches(nextList);
+    if (!ok) {
+      setArduinoCompileLogs((prev) => [
+        ...prev.slice(-8),
+        'Failed to save sketch copy to browser storage.',
+      ]);
+      return;
+    }
+    setSavedSketches(nextList);
+    setArduinoPresetId(saved.id);
+    setArduinoFilename(saved.filename);
+    setSavedArduinoFilename(saved.filename);
+    setSavedArduinoCode(saved.code);
+    setArduinoSavedNotice(true);
+    if (savedNoticeTimerRef.current !== null) {
+      window.clearTimeout(savedNoticeTimerRef.current);
+    }
+    savedNoticeTimerRef.current = window.setTimeout(() => {
+      savedNoticeTimerRef.current = null;
+      setArduinoSavedNotice(false);
+    }, 1800);
+    setArduinoCompileLogs((prev) => [
+      ...prev.slice(-8),
+      `Saved As ${saved.filename} (${nextList.length}/${MAX_SAVED_SKETCHES}).`,
+    ]);
+  };
+
+  const handleDeleteArduinoSketch = (id: string) => {
+    const target = savedSketches.find((s) => s.id === id);
+    if (!target) return;
+    const nextList = removeUserSketch(savedSketches, id);
+    persistUserSketches(nextList);
+    setSavedSketches(nextList);
+
+    // Always fall back cleanly to the untouched default blank template
+    setArduinoPresetId(defaultPreset.id);
+    setArduinoCode(defaultPreset.code);
+    setSavedArduinoCode(defaultPreset.code);
+    setArduinoFilename(defaultPreset.filename);
+    setSavedArduinoFilename(defaultPreset.filename);
+    setArduinoSavedNotice(false);
+    setArduinoDiagnostics([]);
+    setArduinoCompileOk(null);
+    setArduinoRunning(false);
+    setArduinoHasUploaded(false);
+    simRef.current.arduinoRunning = false;
+    setArduinoCompileLogs([
+      `Deleted ${target.filename}.`,
+      `Loaded default template: ${defaultPreset.filename}.`,
+    ]);
+  };
+
+  const handleDownloadArduino = () => {
+    const safeFilename = arduinoFilename.endsWith('.ino')
+      ? arduinoFilename
+      : `${arduinoFilename}.ino`;
+    const blob = new Blob([arduinoCode], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = safeFilename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setArduinoCompileLogs((prev) => [
+      ...prev.slice(-8),
+      `Downloaded ${safeFilename} to your computer.`,
+    ]);
+  };
+
+  const handleClearSerial = () => {
+    if (arduinoRuntimeRef.current) {
+      arduinoRuntimeRef.current.serialLog = [];
+      arduinoRuntimeRef.current.serialPartial = '';
+    }
+    setArduinoStatus((prev) =>
+      prev ? { ...prev, serialLog: [], serialSeq: prev.serialSeq + 1 } : null,
+    );
+  };
+
   const handleCanvasClickCollapse = () => {
     if (placingWaypoint) return;
-    if (!drivePinned && driveOpen) setDriveOpen(false);
+    if (controlMode === 'rnd') {
+      if (!arduinoPinned && arduinoOpen) setArduinoOpen(false);
+    } else if (!drivePinned && driveOpen) {
+      setDriveOpen(false);
+    }
     if (!telemetryPinned && telemetryOpen) setTelemetryOpen(false);
   };
 
@@ -273,6 +655,9 @@ export default function App() {
     setWaypointRunning(false);
     setDirectPwmLeft(0);
     setDirectPwmRight(0);
+    if (controlMode === 'rnd') {
+      handleStopResetArduino();
+    }
     setWaypoints((prev) => {
       const reset = prev.map((w) => ({ ...w, reached: false }));
       simRef.current.waypoints = reset;
@@ -297,6 +682,7 @@ export default function App() {
           onTelemetry={handleTelemetry}
           onWaypointReached={handleWaypointReached}
           onAddWaypointFromFloor={addWaypoint}
+          onArduinoStatus={setArduinoStatus}
         />
       </div>
 
@@ -351,6 +737,20 @@ export default function App() {
                   >
                     <Layers className="h-3.5 w-3.5" />
                     <span>Floating Lab</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleRnd}
+                    aria-pressed={controlMode === 'rnd'}
+                    title="Arduino Nano RnD Programming Mode"
+                    className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      controlMode === 'rnd'
+                        ? 'bg-[#00979D] text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Cpu className="h-3.5 w-3.5" />
+                    <span>RnD</span>
                   </button>
                 </div>
 
@@ -444,49 +844,92 @@ export default function App() {
               />
             </div>
 
-            {/* Desktop Left Drive & Kinematics Panel (constrained by flex-1 min-h-0 so never clips) */}
-            <div className="flex-1 min-h-0 w-[316px] flex flex-col justify-end items-start">
-              <ControlPanel
-                open={driveOpen}
-                pinned={drivePinned}
-                onToggleOpen={() => setDriveOpen((v) => !v)}
-                onTogglePin={() => setDrivePinned((p) => !p)}
-                controlMode={controlMode}
-                onChangeMode={(m) => {
-                  setControlMode(m);
-                  if (m !== 'waypoint') setPlacingWaypoint(false);
-                }}
-                maxPwm={maxPwm}
-                onChangeMaxPwm={setMaxPwm}
-                useDirectPwm={useDirectPwm}
-                directPwmLeft={directPwmLeft}
-                directPwmRight={directPwmRight}
-                onToggleDirectPwm={setUseDirectPwm}
-                onChangeDirectPwm={(l, r) => {
-                  setDirectPwmLeft(l);
-                  setDirectPwmRight(r);
-                }}
-                onJoystickChange={handleJoystickChange}
-                targetSpeedFraction={targetSpeedFraction}
-                targetThetaDeg={targetThetaDeg}
-                onChangeSpeedFraction={setTargetSpeedFraction}
-                onChangeTargetTheta={setTargetThetaDeg}
-                waypoints={waypoints}
-                waypointRunning={waypointRunning}
-                placingWaypoint={placingWaypoint}
-                onTogglePlacingWaypoint={() => setPlacingWaypoint((v) => !v)}
-                onAddWaypoint={addWaypoint}
-                onLoadPresetPath={loadPresetPath}
-                onToggleWaypointRun={() => {
-                  setPlacingWaypoint(false);
-                  if (isFloating) setIsFloating(false);
-                  setWaypointRunning((r) => !r);
-                }}
-                onClearWaypoints={clearWaypoints}
-                onZeroOdometry={() => stageActionsRef.current?.zeroOdometry()}
-                wallFollowerConfig={wallFollowerConfig}
-                onChangeWallFollower={setWallFollowerConfig}
-              />
+            {/* Desktop Left Panel: Arduino IDE (RnD mode) or Drive & Kinematics (constrained by flex-1 min-h-0 so never clips) */}
+            <div className="flex-1 min-h-0 w-auto max-w-full flex flex-col justify-end items-start">
+              {controlMode === 'rnd' ? (
+                <ArduinoIdePanel
+                  open={arduinoOpen}
+                  pinned={arduinoPinned}
+                  onToggleOpen={() => setArduinoOpen((v) => !v)}
+                  onTogglePin={() => setArduinoPinned((p) => !p)}
+                  code={arduinoCode}
+                  filename={arduinoFilename}
+                  selectedPresetId={arduinoPresetId}
+                  savedSketches={savedSketches}
+                  isActiveSavedFile={savedSketches.some((s) => s.id === arduinoPresetId)}
+                  onChangeCode={(next) => {
+                    setArduinoCode(next);
+                    setArduinoDiagnostics([]);
+                    if (arduinoCompileOk !== null) setArduinoCompileOk(null);
+                  }}
+                  onRenameFilename={handleRenameArduinoFilename}
+                  onSelectPreset={handleSelectArduinoPreset}
+                  onDeleteSketch={handleDeleteArduinoSketch}
+                  onVerify={handleVerifyArduino}
+                  onUpload={handleUploadArduino}
+                  onSave={handleSaveArduino}
+                  onSaveAs={handleSaveAsArduino}
+                  onDownload={handleDownloadArduino}
+                  onTogglePlay={handleToggleArduinoPlay}
+                  onStopReset={handleStopResetArduino}
+                  onClearSerial={handleClearSerial}
+                  uploading={arduinoUploading}
+                  running={arduinoRunning}
+                  hasUploaded={arduinoHasUploaded}
+                  hasUnsavedChanges={
+                    arduinoCode !== savedArduinoCode || arduinoFilename !== savedArduinoFilename
+                  }
+                  savedNotice={arduinoSavedNotice}
+                  compileLogs={arduinoCompileLogs}
+                  compileOk={arduinoCompileOk}
+                  diagnostics={arduinoDiagnostics}
+                  arduinoStatus={arduinoStatus}
+                  isFloating={isFloating}
+                  onToggleFloating={handleToggleFloating}
+                />
+              ) : (
+                <ControlPanel
+                  open={driveOpen}
+                  pinned={drivePinned}
+                  onToggleOpen={() => setDriveOpen((v) => !v)}
+                  onTogglePin={() => setDrivePinned((p) => !p)}
+                  controlMode={controlMode}
+                  onChangeMode={(m) => {
+                    setControlMode(m);
+                    if (m !== 'waypoint') setPlacingWaypoint(false);
+                  }}
+                  maxPwm={maxPwm}
+                  onChangeMaxPwm={setMaxPwm}
+                  useDirectPwm={useDirectPwm}
+                  directPwmLeft={directPwmLeft}
+                  directPwmRight={directPwmRight}
+                  onToggleDirectPwm={setUseDirectPwm}
+                  onChangeDirectPwm={(l, r) => {
+                    setDirectPwmLeft(l);
+                    setDirectPwmRight(r);
+                  }}
+                  onJoystickChange={handleJoystickChange}
+                  targetSpeedFraction={targetSpeedFraction}
+                  targetThetaDeg={targetThetaDeg}
+                  onChangeSpeedFraction={setTargetSpeedFraction}
+                  onChangeTargetTheta={setTargetThetaDeg}
+                  waypoints={waypoints}
+                  waypointRunning={waypointRunning}
+                  placingWaypoint={placingWaypoint}
+                  onTogglePlacingWaypoint={() => setPlacingWaypoint((v) => !v)}
+                  onAddWaypoint={addWaypoint}
+                  onLoadPresetPath={loadPresetPath}
+                  onToggleWaypointRun={() => {
+                    setPlacingWaypoint(false);
+                    if (isFloating) setIsFloating(false);
+                    setWaypointRunning((r) => !r);
+                  }}
+                  onClearWaypoints={clearWaypoints}
+                  onZeroOdometry={() => stageActionsRef.current?.zeroOdometry()}
+                  wallFollowerConfig={wallFollowerConfig}
+                  onChangeWallFollower={setWallFollowerConfig}
+                />
+              )}
             </div>
           </div>
 
@@ -568,6 +1011,19 @@ export default function App() {
                   <Layers className="h-3.5 w-3.5" />
                   <span>Floating Lab</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={handleToggleRnd}
+                  aria-pressed={controlMode === 'rnd'}
+                  className={`flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    controlMode === 'rnd'
+                      ? 'bg-[#00979D] text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Cpu className="h-3.5 w-3.5" />
+                  <span>RnD</span>
+                </button>
               </div>
             </header>
 
@@ -590,7 +1046,49 @@ export default function App() {
               onClearAll={clearWaypoints}
               className="self-center max-w-full"
             />
-            {driveOpen && (
+            {controlMode === 'rnd' && arduinoOpen && (
+              <ArduinoIdePanel
+                open={arduinoOpen}
+                pinned={arduinoPinned}
+                onToggleOpen={() => setArduinoOpen(false)}
+                onTogglePin={() => setArduinoPinned((p) => !p)}
+                code={arduinoCode}
+                filename={arduinoFilename}
+                selectedPresetId={arduinoPresetId}
+                savedSketches={savedSketches}
+                isActiveSavedFile={savedSketches.some((s) => s.id === arduinoPresetId)}
+                onChangeCode={(next) => {
+                  setArduinoCode(next);
+                  setArduinoDiagnostics([]);
+                  if (arduinoCompileOk !== null) setArduinoCompileOk(null);
+                }}
+                onRenameFilename={handleRenameArduinoFilename}
+                onSelectPreset={handleSelectArduinoPreset}
+                onDeleteSketch={handleDeleteArduinoSketch}
+                onVerify={handleVerifyArduino}
+                onUpload={handleUploadArduino}
+                onSave={handleSaveArduino}
+                onSaveAs={handleSaveAsArduino}
+                onDownload={handleDownloadArduino}
+                onTogglePlay={handleToggleArduinoPlay}
+                onStopReset={handleStopResetArduino}
+                onClearSerial={handleClearSerial}
+                uploading={arduinoUploading}
+                running={arduinoRunning}
+                hasUploaded={arduinoHasUploaded}
+                hasUnsavedChanges={
+                  arduinoCode !== savedArduinoCode || arduinoFilename !== savedArduinoFilename
+                }
+                savedNotice={arduinoSavedNotice}
+                compileLogs={arduinoCompileLogs}
+                compileOk={arduinoCompileOk}
+                diagnostics={arduinoDiagnostics}
+                arduinoStatus={arduinoStatus}
+                isFloating={isFloating}
+                onToggleFloating={handleToggleFloating}
+              />
+            )}
+            {controlMode !== 'rnd' && driveOpen && (
               <ControlPanel
                 open={driveOpen}
                 pinned={drivePinned}
@@ -644,23 +1142,28 @@ export default function App() {
                 isFloating={isFloating}
               />
             )}
-            {!driveOpen && !telemetryOpen && (
+            {((controlMode === 'rnd' ? !arduinoOpen : !driveOpen) && !telemetryOpen) && (
               <div className="flex items-center justify-between gap-2">
                 <button
                   type="button"
                   onClick={() => {
-                    setDriveOpen(true);
+                    if (controlMode === 'rnd') {
+                      setArduinoOpen(true);
+                    } else {
+                      setDriveOpen(true);
+                    }
                     setTelemetryOpen(false);
                   }}
                   className="pointer-events-auto flex-1 rounded-xl cyprox-surface py-2 px-3 text-xs font-medium text-white cursor-pointer"
                 >
-                  Drive &amp; Path
+                  {controlMode === 'rnd' ? 'Arduino IDE' : 'Drive & Path'}
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     setTelemetryOpen(true);
                     setDriveOpen(false);
+                    setArduinoOpen(false);
                   }}
                   className="pointer-events-auto flex-1 rounded-xl cyprox-surface py-2 px-3 text-xs font-medium text-emerald-300 cursor-pointer"
                 >

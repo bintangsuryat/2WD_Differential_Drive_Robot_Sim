@@ -1,4 +1,4 @@
-export type ControlMode = 'joystick' | 'theta' | 'waypoint' | 'wall_follower';
+export type ControlMode = 'joystick' | 'theta' | 'waypoint' | 'wall_follower' | 'rnd';
 
 export type ViewPreset = 'iso' | 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom';
 

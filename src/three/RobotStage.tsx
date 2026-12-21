@@ -19,8 +19,17 @@ import {
   createInitialWallFollowerPidState,
   createInitialWaypointAvoidanceState,
 } from '../sim/sensors';
+import {
+  computeL298NFromArduinoPins,
+  stepArduinoRuntime,
+  type ArduinoPinSnapshot,
+  type ArduinoRuntime,
+  type SerialEntry,
+} from '../sim/arduinoEngine';
+import { ARDUINO_PINOUT } from '../sim/arduinoSketches';
 import type {
   ControlMode,
+  L298NState,
   ObstacleBox,
   RobotPose,
   RobotTelemetry,
@@ -30,7 +39,11 @@ import type {
   Waypoint,
 } from '../sim/types';
 import { buildRobotModel } from './buildRobotModel';
-import { createArenaFloorTexture, createContactShadowTexture } from './textures';
+import {
+  createArenaFloorTexture,
+  createArenaLogoDecalTexture,
+  createContactShadowTexture,
+} from './textures';
 
 export interface SimulationCommandRef {
   controlMode: ControlMode;
@@ -53,6 +66,18 @@ export interface SimulationCommandRef {
   obstacles: ObstacleBox[];
   wallFollower: WallFollowerConfig;
   autoOrbit?: boolean;
+  arduinoRuntime: ArduinoRuntime | null;
+  arduinoRunning: boolean;
+}
+
+export interface ArduinoUiStatus {
+  phase: 'setup' | 'loop' | 'error' | 'stopped' | 'idle';
+  elapsedMs: number;
+  activeLine: number;
+  pins: ArduinoPinSnapshot;
+  serialLog: SerialEntry[];
+  serialSeq: number;
+  runtimeError: string | null;
 }
 
 export interface StageActions {
@@ -71,6 +96,7 @@ interface RobotStageProps {
   onTelemetry: (telemetry: RobotTelemetry, sample: TelemetrySample | null) => void;
   onWaypointReached: (index: number, allDone: boolean) => void;
   onAddWaypointFromFloor: (x: number, y: number) => void;
+  onArduinoStatus?: (status: ArduinoUiStatus) => void;
 }
 
 const MAX_TRAJ_POINTS = 3500;
@@ -83,10 +109,11 @@ export const RobotStage: React.FC<RobotStageProps> = ({
   onTelemetry,
   onWaypointReached,
   onAddWaypointFromFloor,
+  onArduinoStatus,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const callbacksRef = useRef({ onTelemetry, onWaypointReached, onAddWaypointFromFloor });
-  callbacksRef.current = { onTelemetry, onWaypointReached, onAddWaypointFromFloor };
+  const callbacksRef = useRef({ onTelemetry, onWaypointReached, onAddWaypointFromFloor, onArduinoStatus });
+  callbacksRef.current = { onTelemetry, onWaypointReached, onAddWaypointFromFloor, onArduinoStatus };
 
   useEffect(() => {
     const container = mountRef.current;
@@ -191,6 +218,38 @@ export const RobotStage: React.FC<RobotStageProps> = ({
     outerFloor.rotation.x = -Math.PI / 2;
     outerFloor.position.y = -0.02;
     scene.add(outerFloor);
+
+    // Center Arena Emblem: Bean Electronics logo decal + subtle tactical ring
+    const logoDecalTex = createArenaLogoDecalTexture(maxAniso);
+    const logoDecalGeo = new THREE.PlaneGeometry(6.8, 1.86);
+    const logoDecalMat = new THREE.MeshStandardMaterial({
+      map: logoDecalTex,
+      transparent: true,
+      opacity: 0.72,
+      roughness: 0.88,
+      metalness: 0.04,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+    });
+    const logoDecalMesh = new THREE.Mesh(logoDecalGeo, logoDecalMat);
+    logoDecalMesh.rotation.x = -Math.PI / 2;
+    logoDecalMesh.position.set(0, 0.008, 0);
+    logoDecalMesh.receiveShadow = true;
+    scene.add(logoDecalMesh);
+
+    const centerRingGeo = new THREE.RingGeometry(3.65, 3.73, 72);
+    const centerRingMat = new THREE.MeshBasicMaterial({
+      color: 0x10b981,
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const centerRingMesh = new THREE.Mesh(centerRingGeo, centerRingMat);
+    centerRingMesh.rotation.x = -Math.PI / 2;
+    centerRingMesh.position.set(0, 0.006, 0);
+    scene.add(centerRingMesh);
 
     // Origin axes marker on floor
     const originAxis = new THREE.AxesHelper(1.8);
@@ -694,10 +753,31 @@ export const RobotStage: React.FC<RobotStageProps> = ({
         (keysDown.has('KeyD') || keysDown.has('ArrowRight') ? 1 : 0) -
         (keysDown.has('KeyA') || keysDown.has('ArrowLeft') ? 1 : 0);
 
+      let overrideL298n: L298NState | null = null;
       if (kbX !== 0 || kbY !== 0) {
         const res = joystickToPwm(kbX, kbY, cmd.maxPwm);
         pwmLeft = res.pwmLeft;
         pwmRight = res.pwmRight;
+      } else if (cmd.controlMode === 'rnd') {
+        const rt = cmd.arduinoRuntime;
+        if (rt && cmd.arduinoRunning) {
+          stepArduinoRuntime(rt, dt * 1000, {
+            leftCm: sensors.left.distanceCm,
+            frontCm: sensors.front.distanceCm,
+            rightCm: sensors.right.distanceCm,
+          });
+        } else if (rt) {
+          rt.txPulseMs = Math.max(0, rt.txPulseMs - dt * 1000);
+          rt.rxPulseMs = Math.max(0, rt.rxPulseMs - dt * 1000);
+        }
+        if (rt && cmd.arduinoRunning) {
+          overrideL298n = computeL298NFromArduinoPins(rt.pins);
+          pwmLeft = overrideL298n.leftSignedPwm;
+          pwmRight = overrideL298n.rightSignedPwm;
+        } else {
+          pwmLeft = 0;
+          pwmRight = 0;
+        }
       } else if (cmd.useDirectPwm) {
         pwmLeft = cmd.directPwmLeft;
         pwmRight = cmd.directPwmRight;
@@ -762,7 +842,7 @@ export const RobotStage: React.FC<RobotStageProps> = ({
         }
       }
 
-      const l298n = computeL298NState(pwmLeft, pwmRight);
+      const l298n = overrideL298n ?? computeL298NState(pwmLeft, pwmRight);
       const omegaLeft = pwmToWheelOmega(l298n.leftSignedPwm);
       const omegaRight = pwmToWheelOmega(l298n.rightSignedPwm);
       const fk = forwardDifferentialDrive(omegaLeft, omegaRight);
@@ -830,6 +910,18 @@ export const RobotStage: React.FC<RobotStageProps> = ({
       robot.l298nLedB.color.setHex(
         l298n.rightSignedPwm > 0 ? 0x22d3ee : l298n.rightSignedPwm < 0 ? 0xf59e0b : 0x1e293b,
       );
+
+      // Update Arduino Nano SMD LEDs (L/D13, TX, RX)
+      const nanoRt = cmd.arduinoRuntime;
+      if (nanoRt && cmd.controlMode === 'rnd') {
+        robot.nanoLedL.color.setHex(nanoRt.pins.digital[ARDUINO_PINOUT.LED_BUILTIN] ? 0xfacc15 : 0x334155);
+        robot.nanoLedTx.color.setHex(nanoRt.txPulseMs > 0 ? 0xf59e0b : 0x334155);
+        robot.nanoLedRx.color.setHex(nanoRt.rxPulseMs > 0 ? 0x22d3ee : 0x334155);
+      } else {
+        robot.nanoLedL.color.setHex(Math.abs(pwmLeft) > 0 || Math.abs(pwmRight) > 0 ? 0xfacc15 : 0x334155);
+        robot.nanoLedTx.color.setHex(0x334155);
+        robot.nanoLedRx.color.setHex(0x334155);
+      }
 
       // Ground contact shadow & floating pedestal ring
       contactShadow.position.set(rx, 0.015, rz);
@@ -1002,6 +1094,25 @@ export const RobotStage: React.FC<RobotStageProps> = ({
               }
             : null,
         );
+
+        if (cmd.controlMode === 'rnd' && callbacksRef.current.onArduinoStatus) {
+          const rt = cmd.arduinoRuntime;
+          if (rt) {
+            callbacksRef.current.onArduinoStatus({
+              phase: rt.phase,
+              elapsedMs: rt.elapsedMs,
+              activeLine: rt.activeLine,
+              pins: {
+                modes: { ...rt.pins.modes },
+                digital: { ...rt.pins.digital },
+                pwm: { ...rt.pins.pwm },
+              },
+              serialLog: rt.serialLog.slice(),
+              serialSeq: rt.serialSeq,
+              runtimeError: rt.runtimeError,
+            });
+          }
+        }
       }
 
       renderer.render(scene, camera);
@@ -1026,6 +1137,11 @@ export const RobotStage: React.FC<RobotStageProps> = ({
       robot.dispose();
       floorTex.dispose();
       floorMat.dispose();
+      logoDecalTex.dispose();
+      logoDecalGeo.dispose();
+      logoDecalMat.dispose();
+      centerRingGeo.dispose();
+      centerRingMat.dispose();
       shadowTex.dispose();
       contactShadowMat.dispose();
       trajGeo.dispose();

@@ -1,5 +1,5 @@
 {
-  "name": "OrvynBot 3D — Differential Drive Simulator",
+  "name": "BeanBot Differential Drive Mobile Robot",
   "description": "Real-time 3D differential drive mobile robot simulator with L298N PWM kinematics, HC-SR04 ultrasonic sensors, wheel encoder odometry, waypoint path planning, floating vector lab, and interactive 3D ViewCube.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

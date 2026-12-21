@@ -97,7 +97,7 @@ export function createEncoderDiscTexture(maxAnisotropy: number): THREE.CanvasTex
 }
 
 /**
- * Generates an Orvyn-styled precision dark lab arena floor grid texture.
+ * Generates a BeanBot precision dark lab arena floor grid texture.
  */
 export function createArenaFloorTexture(maxAnisotropy: number): THREE.CanvasTexture {
   const size = 1024;
@@ -176,5 +176,80 @@ export function createContactShadowTexture(): THREE.CanvasTexture {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Generates a crisp center-arena floor emblem texture with the Bean Electronics logo.
+ * Draws the matte light badge plate immediately, then composites the logo once loaded.
+ */
+export function createArenaLogoDecalTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const width = 1024;
+  const height = 280;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d')!;
+
+  const drawBadge = (logoImg?: HTMLImageElement) => {
+    ctx.clearRect(0, 0, width, height);
+
+    const pad = 12;
+    const rx = pad;
+    const ry = pad;
+    const rw = width - pad * 2;
+    const rh = height - pad * 2;
+    const radius = 28;
+
+    // Soft opaque frosted plate (translucency controlled on Three.js material) so multiply blends seamlessly
+    ctx.beginPath();
+    ctx.roundRect(rx, ry, rw, rh, radius);
+    ctx.fillStyle = '#d4e0dd';
+    ctx.fill();
+
+    // Subtle emerald outer border
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.58)';
+    ctx.stroke();
+
+    // Inner hairline frame
+    ctx.beginPath();
+    ctx.roundRect(rx + 10, ry + 10, rw - 20, rh - 20, radius - 8);
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
+    ctx.stroke();
+
+    if (logoImg && logoImg.naturalWidth > 0 && logoImg.naturalHeight > 0) {
+      const innerW = rw - 110;
+      const innerH = rh - 56;
+      const imgAspect = logoImg.naturalWidth / logoImg.naturalHeight;
+      let drawW = innerW;
+      let drawH = drawW / imgAspect;
+      if (drawH > innerH) {
+        drawH = innerH;
+        drawW = drawH * imgAspect;
+      }
+      const dx = (width - drawW) / 2;
+      const dy = (height - drawH) / 2;
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.drawImage(logoImg, dx, dy, drawW, drawH);
+      ctx.restore();
+    }
+  };
+
+  drawBadge();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+
+  const img = new Image();
+  img.onload = () => {
+    drawBadge(img);
+    tex.needsUpdate = true;
+  };
+  img.src = '/assets/bean-electronics-logo.png';
+
   return tex;
 }
