@@ -22,7 +22,17 @@ import {
   type ArduinoRuntime,
   type CompileDiagnostic,
 } from './sim/arduinoEngine';
-import { ARDUINO_SKETCH_PRESETS } from './sim/arduinoSketches';
+import {
+  ARDUINO_SKETCH_PRESETS,
+  DEFAULT_ARDUINO_PINOUT,
+  formatNanoPinShort,
+  getPresetWithPinout,
+  isSamePinout,
+  loadPinoutFromStorage,
+  rewriteSketchPinDefines,
+  savePinoutToStorage,
+  type ArduinoPinoutConfig,
+} from './sim/arduinoSketches';
 import {
   MAX_SAVED_SKETCHES,
   loadUserSketches,
@@ -33,6 +43,12 @@ import {
   upsertUserSketch,
   type SavedSketchFile,
 } from './sim/sketchStorage';
+import {
+  generateArduinoFromBlocks,
+  loadScratchWorkspaceFromStorage,
+  saveScratchWorkspaceToStorage,
+  type ScratchWorkspace,
+} from './sim/scratchBlocks';
 import { DEFAULT_ARENA_OBSTACLES, DEFAULT_WALL_FOLLOWER_CONFIG } from './sim/sensors';
 import type {
   ControlMode,
@@ -121,13 +137,24 @@ export default function App() {
   const defaultPreset =
     ARDUINO_SKETCH_PRESETS.find((p) => p.id === 'blank_l298n') ?? ARDUINO_SKETCH_PRESETS[0];
 
+  const [arduinoPinout, setArduinoPinout] = useState<ArduinoPinoutConfig>(() =>
+    loadPinoutFromStorage(),
+  );
+  const [arduinoEditorMode, setArduinoEditorMode] = useState<'code' | 'blocks'>('code');
+  const [scratchWorkspace, setScratchWorkspace] = useState<ScratchWorkspace>(() =>
+    loadScratchWorkspaceFromStorage(),
+  );
   const [savedSketches, setSavedSketches] = useState<SavedSketchFile[]>(() => loadUserSketches());
   const [arduinoOpen, setArduinoOpen] = useState(true);
   const [arduinoPinned, setArduinoPinned] = useState(true);
   const [arduinoPresetId, setArduinoPresetId] = useState(defaultPreset.id);
-  const [arduinoCode, setArduinoCode] = useState(defaultPreset.code);
+  const [arduinoCode, setArduinoCode] = useState(() =>
+    rewriteSketchPinDefines(defaultPreset.code, loadPinoutFromStorage()),
+  );
   const [arduinoFilename, setArduinoFilename] = useState(defaultPreset.filename);
-  const [savedArduinoCode, setSavedArduinoCode] = useState(defaultPreset.code);
+  const [savedArduinoCode, setSavedArduinoCode] = useState(() =>
+    rewriteSketchPinDefines(defaultPreset.code, loadPinoutFromStorage()),
+  );
   const [savedArduinoFilename, setSavedArduinoFilename] = useState(defaultPreset.filename);
   const [arduinoSavedNotice, setArduinoSavedNotice] = useState(false);
   const [arduinoRunning, setArduinoRunning] = useState(false);
@@ -190,6 +217,7 @@ export default function App() {
     autoOrbit: false,
     arduinoRuntime: null,
     arduinoRunning: false,
+    arduinoPinout: DEFAULT_ARDUINO_PINOUT,
   });
 
   // Sync reactive UI state to mutable simulation ref
@@ -211,6 +239,7 @@ export default function App() {
   simRef.current.autoOrbit = autoOrbit;
   simRef.current.arduinoRuntime = arduinoRuntimeRef.current;
   simRef.current.arduinoRunning = arduinoRunning;
+  simRef.current.arduinoPinout = arduinoPinout;
 
   const handleTelemetry = useCallback((nextTelemetry: RobotTelemetry, sample: TelemetrySample | null) => {
     setTelemetry(nextTelemetry);
@@ -328,7 +357,14 @@ export default function App() {
   };
 
   const handleVerifyArduino = () => {
-    const compiled = compileArduinoSketch(arduinoCode);
+    const source =
+      arduinoEditorMode === 'blocks'
+        ? generateArduinoFromBlocks(scratchWorkspace, arduinoPinout)
+        : arduinoCode;
+    if (arduinoEditorMode === 'blocks' && source !== arduinoCode) {
+      setArduinoCode(source);
+    }
+    const compiled = compileArduinoSketch(source, arduinoFilename);
     setArduinoCompileOk(compiled.ok);
     setArduinoCompileLogs(compiled.compileLog);
     setArduinoDiagnostics(compiled.diagnostics);
@@ -340,13 +376,22 @@ export default function App() {
       uploadTimerRef.current = null;
     }
 
-    const compiled = compileArduinoSketch(arduinoCode);
+    const source =
+      arduinoEditorMode === 'blocks'
+        ? generateArduinoFromBlocks(scratchWorkspace, arduinoPinout)
+        : arduinoCode;
+    if (arduinoEditorMode === 'blocks' && source !== arduinoCode) {
+      setArduinoCode(source);
+    }
+
+    const compiled = compileArduinoSketch(source, arduinoFilename);
     setArduinoCompileOk(compiled.ok);
     setArduinoDiagnostics(compiled.diagnostics);
 
     if (!compiled.ok) {
       setArduinoCompileLogs(compiled.compileLog);
       setArduinoRunning(false);
+      simRef.current.arduinoRunning = false;
       setArduinoUploading(false);
       return;
     }
@@ -361,7 +406,7 @@ export default function App() {
 
     uploadTimerRef.current = window.setTimeout(() => {
       uploadTimerRef.current = null;
-      const runtime = createArduinoRuntime(compiled);
+      const runtime = createArduinoRuntime(compiled, arduinoPinout);
       arduinoRuntimeRef.current = runtime;
       simRef.current.arduinoRuntime = runtime;
       setArduinoHasUploaded(true);
@@ -392,7 +437,7 @@ export default function App() {
   const handleToggleArduinoPlay = () => {
     if (!arduinoHasUploaded || !arduinoRuntimeRef.current) return;
     if (arduinoRuntimeRef.current.phase === 'error' || arduinoRuntimeRef.current.phase === 'stopped') {
-      const fresh = createArduinoRuntime(arduinoRuntimeRef.current.program);
+      const fresh = createArduinoRuntime(arduinoRuntimeRef.current.program, arduinoPinout);
       arduinoRuntimeRef.current = fresh;
       simRef.current.arduinoRuntime = fresh;
     }
@@ -408,7 +453,7 @@ export default function App() {
     setArduinoRunning(false);
     simRef.current.arduinoRunning = false;
     if (arduinoRuntimeRef.current) {
-      const fresh = createArduinoRuntime(arduinoRuntimeRef.current.program);
+      const fresh = createArduinoRuntime(arduinoRuntimeRef.current.program, arduinoPinout);
       arduinoRuntimeRef.current = fresh;
       simRef.current.arduinoRuntime = fresh;
       setArduinoStatus({
@@ -454,8 +499,9 @@ export default function App() {
       return;
     }
 
-    const preset = ARDUINO_SKETCH_PRESETS.find((p) => p.id === presetId);
-    if (!preset) return;
+    const basePreset = ARDUINO_SKETCH_PRESETS.find((p) => p.id === presetId);
+    if (!basePreset) return;
+    const preset = getPresetWithPinout(basePreset, arduinoPinout);
     setArduinoPresetId(preset.id);
     setArduinoCode(preset.code);
     setSavedArduinoCode(preset.code);
@@ -472,6 +518,67 @@ export default function App() {
       preset.description,
       'Saving creates a copy in File Tersimpan so templates stay clean.',
     ]);
+  };
+
+  const handleApplyPinout = (nextPinout: ArduinoPinoutConfig) => {
+    const cleanPinout: ArduinoPinoutConfig = { ...nextPinout };
+    setArduinoPinout(cleanPinout);
+    simRef.current.arduinoPinout = cleanPinout;
+    savePinoutToStorage(cleanPinout);
+
+    if (arduinoRuntimeRef.current) {
+      arduinoRuntimeRef.current.pinout = { ...cleanPinout };
+    }
+    if (arduinoRunning) {
+      setArduinoRunning(false);
+      simRef.current.arduinoRunning = false;
+    }
+
+    // Automatically adjust #define pins & wiring comments in active editor sketch or Scratch blocks
+    const isPresetActive = ARDUINO_SKETCH_PRESETS.some((p) => p.id === arduinoPresetId);
+    const updatedCode =
+      arduinoEditorMode === 'blocks'
+        ? generateArduinoFromBlocks(scratchWorkspace, cleanPinout)
+        : rewriteSketchPinDefines(arduinoCode, cleanPinout);
+    if (updatedCode !== arduinoCode) {
+      setArduinoCode(updatedCode);
+      if (isPresetActive && arduinoCode === savedArduinoCode) {
+        setSavedArduinoCode(updatedCode);
+      }
+    }
+    setArduinoDiagnostics([]);
+    setArduinoCompileOk(null);
+
+    const modeLabel = isSamePinout(cleanPinout, DEFAULT_ARDUINO_PINOUT)
+      ? 'default'
+      : 'custom';
+    setArduinoCompileLogs([
+      `Applied ${modeLabel} pin wiring: ENA=${formatNanoPinShort(cleanPinout.ENA)}, IN1=${formatNanoPinShort(cleanPinout.IN1)}, IN2=${formatNanoPinShort(cleanPinout.IN2)}, ENB=${formatNanoPinShort(cleanPinout.ENB)}, IN3=${formatNanoPinShort(cleanPinout.IN3)}, IN4=${formatNanoPinShort(cleanPinout.IN4)}.`,
+      `HC-SR04: L(${formatNanoPinShort(cleanPinout.TRIG_LEFT)}/${formatNanoPinShort(cleanPinout.ECHO_LEFT)}), F(${formatNanoPinShort(cleanPinout.TRIG_FRONT)}/${formatNanoPinShort(cleanPinout.ECHO_FRONT)}), R(${formatNanoPinShort(cleanPinout.TRIG_RIGHT)}/${formatNanoPinShort(cleanPinout.ECHO_RIGHT)}) · LED=${formatNanoPinShort(cleanPinout.LED_BUILTIN)}.`,
+      'Sketch example dan #define pin otomatis disesuaikan — klik Upload (→) untuk flash ulang.',
+    ]);
+  };
+
+  const handleChangeArduinoEditorMode = (mode: 'code' | 'blocks') => {
+    setArduinoEditorMode(mode);
+    if (mode === 'blocks') {
+      const hasBlocks =
+        scratchWorkspace.setupBlocks.length > 0 || scratchWorkspace.loopBlocks.length > 0;
+      if (hasBlocks) {
+        setArduinoCode(generateArduinoFromBlocks(scratchWorkspace, arduinoPinout));
+      }
+      setArduinoDiagnostics([]);
+      setArduinoCompileOk(null);
+    }
+  };
+
+  const handleChangeScratchWorkspace = (nextWs: ScratchWorkspace) => {
+    setScratchWorkspace(nextWs);
+    saveScratchWorkspaceToStorage(nextWs);
+    const generated = generateArduinoFromBlocks(nextWs, arduinoPinout);
+    setArduinoCode(generated);
+    setArduinoDiagnostics([]);
+    if (arduinoCompileOk !== null) setArduinoCompileOk(null);
   };
 
   const handleRenameArduinoFilename = (rawName: string) => {
@@ -682,7 +789,13 @@ export default function App() {
           onTelemetry={handleTelemetry}
           onWaypointReached={handleWaypointReached}
           onAddWaypointFromFloor={addWaypoint}
-          onArduinoStatus={setArduinoStatus}
+          onArduinoStatus={(status) => {
+            setArduinoStatus(status);
+            if (status.phase === 'error' && simRef.current.arduinoRunning) {
+              simRef.current.arduinoRunning = false;
+              setArduinoRunning(false);
+            }
+          }}
         />
       </div>
 
@@ -884,6 +997,12 @@ export default function App() {
                   compileOk={arduinoCompileOk}
                   diagnostics={arduinoDiagnostics}
                   arduinoStatus={arduinoStatus}
+                  pinout={arduinoPinout}
+                  onApplyPinout={handleApplyPinout}
+                  editorMode={arduinoEditorMode}
+                  onChangeEditorMode={handleChangeArduinoEditorMode}
+                  scratchWorkspace={scratchWorkspace}
+                  onChangeScratchWorkspace={handleChangeScratchWorkspace}
                   isFloating={isFloating}
                   onToggleFloating={handleToggleFloating}
                 />
@@ -1084,6 +1203,12 @@ export default function App() {
                 compileOk={arduinoCompileOk}
                 diagnostics={arduinoDiagnostics}
                 arduinoStatus={arduinoStatus}
+                pinout={arduinoPinout}
+                onApplyPinout={handleApplyPinout}
+                editorMode={arduinoEditorMode}
+                onChangeEditorMode={handleChangeArduinoEditorMode}
+                scratchWorkspace={scratchWorkspace}
+                onChangeScratchWorkspace={handleChangeScratchWorkspace}
                 isFloating={isFloating}
                 onToggleFloating={handleToggleFloating}
               />

@@ -1,5 +1,5 @@
 import { clamp } from './kinematics';
-import { ARDUINO_PINOUT, ARDUINO_PWM_PINS } from './arduinoSketches';
+import { ARDUINO_PINOUT, ARDUINO_PWM_PINS, type ArduinoPinoutConfig } from './arduinoSketches';
 import type { L298NState } from './types';
 
 export interface ArduinoPinSnapshot {
@@ -22,6 +22,8 @@ export interface CompileDiagnostic {
 export interface CompiledArduinoProgram {
   ok: boolean;
   diagnostics: CompileDiagnostic[];
+  warnings?: CompileDiagnostic[];
+  filename?: string;
   flashBytes: number;
   sramBytes: number;
   compileLog: string[];
@@ -54,6 +56,7 @@ export interface ArduinoRuntime {
   globalsEnv: Map<string, Value>;
   gen: Generator<VmYield, void, undefined> | null;
   sensorsRef: ArduinoSensorInputs;
+  pinout: ArduinoPinoutConfig;
 }
 
 type Value = number | string | boolean;
@@ -149,6 +152,10 @@ const BUILTIN_CONSTANTS: Record<string, Value> = {
   PI: Math.PI,
   HALF_PI: Math.PI / 2,
   TWO_PI: Math.PI * 2,
+  DEC: 10,
+  HEX: 16,
+  OCT: 8,
+  BIN: 2,
 };
 
 function createEmptyPinSnapshot(): ArduinoPinSnapshot {
@@ -167,7 +174,10 @@ function createEmptyPinSnapshot(): ArduinoPinSnapshot {
  * Converts Arduino Nano pin states directly into L298N Dual H-Bridge outputs.
  * Matches realistic wiring: ENA=D5, IN1=D7, IN2=D8, ENB=D6, IN3=D9, IN4=D10
  */
-export function computeL298NFromArduinoPins(pins: ArduinoPinSnapshot): L298NState {
+export function computeL298NFromArduinoPins(
+  pins: ArduinoPinSnapshot,
+  pinout: ArduinoPinoutConfig = ARDUINO_PINOUT,
+): L298NState {
   const getEnablePwm = (pin: number): number => {
     const analogVal = pins.pwm[pin];
     if (analogVal !== null && analogVal !== undefined) {
@@ -176,20 +186,20 @@ export function computeL298NFromArduinoPins(pins: ArduinoPinSnapshot): L298NStat
     return pins.digital[pin] ? 255 : 0;
   };
 
-  const ena = getEnablePwm(ARDUINO_PINOUT.ENA);
-  const enb = getEnablePwm(ARDUINO_PINOUT.ENB);
-  const in1 = Boolean(pins.digital[ARDUINO_PINOUT.IN1]);
-  const in2 = Boolean(pins.digital[ARDUINO_PINOUT.IN2]);
-  const in3 = Boolean(pins.digital[ARDUINO_PINOUT.IN3]);
-  const in4 = Boolean(pins.digital[ARDUINO_PINOUT.IN4]);
+  const ena = getEnablePwm(pinout.ENA);
+  const enb = getEnablePwm(pinout.ENB);
+  const in1 = Boolean(pins.digital[pinout.IN1]);
+  const in2 = Boolean(pins.digital[pinout.IN2]);
+  const in3 = Boolean(pins.digital[pinout.IN3]);
+  const in4 = Boolean(pins.digital[pinout.IN4]);
 
   let leftSignedPwm = 0;
   if (in1 && !in2) leftSignedPwm = ena;
-  else if (!in1 && in2) leftSignedPwm = -ena;
+  else if (!in1 && in2) leftSignedPwm = ena === 0 ? 0 : -ena;
 
   let rightSignedPwm = 0;
   if (in3 && !in4) rightSignedPwm = enb;
-  else if (!in3 && in4) rightSignedPwm = -enb;
+  else if (!in3 && in4) rightSignedPwm = enb === 0 ? 0 : -enb;
 
   return {
     enaPwm: ena,
@@ -203,19 +213,42 @@ export function computeL298NFromArduinoPins(pins: ArduinoPinSnapshot): L298NStat
   };
 }
 
+const VALID_DIRECTIVES = new Set([
+  '#define',
+  '#include',
+  '#pragma',
+  '#if',
+  '#ifdef',
+  '#ifndef',
+  '#else',
+  '#elif',
+  '#endif',
+  '#undef',
+]);
+
 /**
- * Preprocess comments & #define macros while keeping line numbers 1-to-1 accurate.
+ * Preprocess comments & #define macros while keeping line numbers 1-to-1 accurate
+ * and catching preprocessor syntax mistakes like real avr-gcc.
  */
 function preprocessSource(source: string): {
   cleaned: string;
   defines: Record<string, Value>;
+  flagDefines: Set<string>;
+  errors: CompileDiagnostic[];
+  warnings: CompileDiagnostic[];
 } {
   const defines: Record<string, Value> = {};
+  const flagDefines = new Set<string>();
+  const errors: CompileDiagnostic[] = [];
+  const warnings: CompileDiagnostic[] = [];
   const lines = source.replace(/\r\n/g, '\n').split('\n');
   let inBlockComment = false;
+  let blockCommentStartLine = 1;
   const outLines: string[] = [];
 
-  for (const rawLine of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const lineNum = lineIdx + 1;
+    const rawLine = lines[lineIdx];
     let line = '';
     let i = 0;
     let inStr = false;
@@ -245,6 +278,7 @@ function preprocessSource(source: string): {
       if (ch === '/' && next === '/') break;
       if (ch === '/' && next === '*') {
         inBlockComment = true;
+        blockCommentStartLine = lineNum;
         i += 2;
         continue;
       }
@@ -254,32 +288,85 @@ function preprocessSource(source: string): {
     }
 
     const trimmed = line.trim();
-    if (trimmed.startsWith('#define')) {
-      const m = /^#define\s+([A-Za-z_]\w*)\s+(.+)$/.exec(trimmed);
-      if (m) {
-        const name = m[1];
-        const rawVal = m[2].trim();
-        if (rawVal in BUILTIN_CONSTANTS) {
-          defines[name] = BUILTIN_CONSTANTS[rawVal];
-        } else if (rawVal in defines) {
-          defines[name] = defines[rawVal];
-        } else if (/^-?\d+(\.\d+)?$/.test(rawVal)) {
-          defines[name] = Number(rawVal);
-        } else if (rawVal.startsWith('"') && rawVal.endsWith('"')) {
-          defines[name] = rawVal.slice(1, -1);
-        } else {
-          defines[name] = rawVal;
-        }
+    if (trimmed.startsWith('#')) {
+      const dirMatch = /^(#[A-Za-z_]*)/.exec(trimmed);
+      const directive = dirMatch ? dirMatch[1] : '#';
+
+      if (!VALID_DIRECTIVES.has(directive)) {
+        errors.push({
+          line: lineNum,
+          message: `invalid preprocessing directive ${directive}`,
+        });
+        outLines.push('');
+        continue;
       }
-      outLines.push('');
-    } else if (trimmed.startsWith('#include') || trimmed.startsWith('#pragma')) {
-      outLines.push('');
+
+      if (directive === '#define') {
+        const rest = trimmed.slice('#define'.length).trim();
+        if (!rest) {
+          errors.push({ line: lineNum, message: 'no macro name given in #define directive' });
+        } else {
+          const m = /^([A-Za-z_]\w*)(?:\s+(.+))?$/.exec(rest);
+          if (!m) {
+            errors.push({ line: lineNum, message: 'macro names must be identifiers' });
+          } else {
+            const name = m[1];
+            const rawVal = m[2]?.trim();
+            if (rawVal === undefined || rawVal === '') {
+              flagDefines.add(name);
+            } else {
+              let parsedVal: Value;
+              if (rawVal in BUILTIN_CONSTANTS) {
+                parsedVal = BUILTIN_CONSTANTS[rawVal];
+              } else if (rawVal in defines) {
+                parsedVal = defines[rawVal];
+              } else if (/^-?\d+(\.\d+)?$/.test(rawVal)) {
+                parsedVal = Number(rawVal);
+              } else if (rawVal.startsWith('"') && rawVal.endsWith('"')) {
+                parsedVal = rawVal.slice(1, -1);
+              } else if (/^'(?:\\.|[^'])'$/.test(rawVal)) {
+                parsedVal = rawVal.charCodeAt(1);
+              } else if (/^[A-Za-z_]\w*$/.test(rawVal)) {
+                errors.push({
+                  line: lineNum,
+                  message: `'${rawVal}' in #define ${name} was not declared in this scope`,
+                });
+                parsedVal = rawVal;
+              } else {
+                parsedVal = rawVal;
+              }
+
+              if (name in defines && defines[name] !== parsedVal) {
+                warnings.push({ line: lineNum, message: `"${name}" redefined` });
+              }
+              defines[name] = parsedVal;
+              flagDefines.delete(name);
+            }
+          }
+        }
+        outLines.push('');
+      } else if (directive === '#include') {
+        const rest = trimmed.slice('#include'.length).trim();
+        if (!rest || !(/^<[^>]+>$/.test(rest) || /^"[^"]+"$/.test(rest))) {
+          errors.push({ line: lineNum, message: `#include expects "FILENAME" or <FILENAME>` });
+        }
+        outLines.push('');
+      } else {
+        outLines.push('');
+      }
     } else {
       outLines.push(line);
     }
   }
 
-  return { cleaned: outLines.join('\n'), defines };
+  if (inBlockComment) {
+    errors.push({
+      line: blockCommentStartLine,
+      message: "unterminated comment '/*'",
+    });
+  }
+
+  return { cleaned: outLines.join('\n'), defines, flagDefines, errors, warnings };
 }
 
 function tokenize(source: string): Token[] {
@@ -338,11 +425,21 @@ function tokenize(source: string): Token[] {
 
     if (/[0-9]/.test(ch)) {
       let num = '';
+      let dotCount = 0;
       while (i < source.length && /[0-9.]/.test(source[i])) {
+        if (source[i] === '.') dotCount++;
         num += source[i++];
       }
-      // skip optional UL / L / f numeric suffixes
-      while (i < source.length && /[uUlLfF]/.test(source[i])) i++;
+      if (dotCount > 1) {
+        throw { line, message: `too many decimal points in number '${num}'` };
+      }
+      let suffix = '';
+      while (i < source.length && /[A-Za-z_]/.test(source[i])) {
+        suffix += source[i++];
+      }
+      if (suffix && !/^(u|l|ul|lu|ull|llu|f|U|L|UL|LU|ULL|LLU|F)$/.test(suffix)) {
+        throw { line, message: `invalid suffix '${suffix}' on integer/float constant '${num}${suffix}'` };
+      }
       tokens.push({ type: 'number', value: num, line });
       continue;
     }
@@ -409,12 +506,16 @@ class Parser {
     return false;
   }
 
-  private expect(type: TokenType, value?: string, hint?: string): Token {
+  private lastLine(): number {
+    return this.pos > 0 ? this.tokens[this.pos - 1].line : this.peek().line;
+  }
+
+  private expect(type: TokenType, value?: string, hint?: string, usePrevLine = false): Token {
     const t = this.peek();
     if (t.type !== type || (value !== undefined && t.value !== value)) {
       throw {
-        line: t.line,
-        message: hint ?? `Expected '${value ?? type}', found '${t.value || 'end of file'}'`,
+        line: usePrevLine ? this.lastLine() : t.line,
+        message: hint ?? `expected '${value ?? type}', found '${t.value || 'end of file'}'`,
       };
     }
     return this.next();
@@ -444,31 +545,42 @@ class Parser {
     const functions: Record<string, FuncDecl> = {};
 
     while (this.peek().type !== 'eof') {
+      if (this.peek().type === 'punct' && this.peek().value === '}') {
+        throw { line: this.peek().line, message: "expected declaration before '}' token" };
+      }
       const startLine = this.peek().line;
       const typeName = this.parseType();
-      const nameTok = this.expect('ident', undefined, 'Expected function or variable name');
+      const nameTok = this.expect('ident', undefined, `expected function or variable name after '${typeName}'`);
 
       if (this.match('punct', '(')) {
         const params: Array<{ type: string; name: string }> = [];
         if (!this.match('punct', ')')) {
-          do {
-            const pType = this.parseType();
-            const pName = this.expect('ident', undefined, 'Expected parameter name').value;
-            params.push({ type: pType, name: pName });
-          } while (this.match('punct', ','));
-          this.expect('punct', ')', "Expected ')' after parameter list");
+          if (this.peek().type === 'ident' && this.peek().value === 'void' && this.peek(1).type === 'punct' && this.peek(1).value === ')') {
+            this.next();
+            this.next();
+          } else {
+            do {
+              const pType = this.parseType();
+              const pName = this.expect('ident', undefined, 'expected parameter name').value;
+              params.push({ type: pType, name: pName });
+            } while (this.match('punct', ','));
+            this.expect('punct', ')', "expected ')' after parameter list", true);
+          }
         }
-        this.expect('punct', '{', `Expected '{' to begin function '${nameTok.value}'`);
+        this.expect('punct', '{', `expected '{' to begin function '${nameTok.value}'`, true);
         const body = this.parseBlockContents();
+        if (functions[nameTok.value]) {
+          throw { line: startLine, message: `redefinition of '${typeName} ${nameTok.value}()'` };
+        }
         functions[nameTok.value] = { name: nameTok.value, returnType: typeName, params, body, line: startLine };
       } else {
         // Support comma-separated globals e.g. int a = 1, b = 2;
         globals.push(this.finishVarDecl(typeName, nameTok.value, startLine));
         while (this.match('punct', ',')) {
-          const extra = this.expect('ident', undefined, 'Expected variable name');
+          const extra = this.expect('ident', undefined, 'expected variable name');
           globals.push(this.finishVarDecl(typeName, extra.value, extra.line));
         }
-        this.expect('punct', ';', "Missing ';' after global variable declaration");
+        this.expect('punct', ';', "expected ';' after global variable declaration", true);
       }
     }
 
@@ -562,31 +674,35 @@ class Parser {
       return { kind: 'for', init, cond, update, body, line: t.line };
     }
 
+    if (t.type === 'ident' && t.value === 'else') {
+      throw { line: t.line, message: "'else' without a previous 'if'" };
+    }
+
     if (t.type === 'ident' && t.value === 'return') {
       this.next();
       let value: Expr | null = null;
       if (!(this.peek().type === 'punct' && this.peek().value === ';')) {
         value = this.parseExpr();
       }
-      this.expect('punct', ';', "Missing ';' after return statement");
+      this.expect('punct', ';', "expected ';' after return statement", true);
       return { kind: 'return', value, line: t.line };
     }
 
     if (t.type === 'ident' && t.value === 'break') {
       this.next();
-      this.expect('punct', ';', "Missing ';' after break");
+      this.expect('punct', ';', "expected ';' after break", true);
       return { kind: 'break', line: t.line };
     }
 
     if (t.type === 'ident' && t.value === 'continue') {
       this.next();
-      this.expect('punct', ';', "Missing ';' after continue");
+      this.expect('punct', ';', "expected ';' after continue", true);
       return { kind: 'continue', line: t.line };
     }
 
     if (this.isTypeStart()) {
       const vType = this.parseType();
-      const nameTok = this.expect('ident', undefined, 'Expected variable name');
+      const nameTok = this.expect('ident', undefined, 'expected variable name');
       const first = this.finishVarDecl(vType, nameTok.value, nameTok.line);
       if (this.match('punct', ',')) {
         const list: Stmt[] = [first];
@@ -594,15 +710,15 @@ class Parser {
           const extra = this.expect('ident');
           list.push(this.finishVarDecl(vType, extra.value, extra.line));
         } while (this.match('punct', ','));
-        this.expect('punct', ';', "Missing ';' after declaration");
+        this.expect('punct', ';', "expected ';' after declaration", true);
         return { kind: 'block', body: list, line: t.line };
       }
-      this.expect('punct', ';', "Missing ';' after variable declaration");
+      this.expect('punct', ';', `expected ';' before '${this.peek().value || 'end of block'}'`, true);
       return first;
     }
 
     const expr = this.parseExpr();
-    this.expect('punct', ';', "Missing ';' before '" + (this.peek().value || 'end of block') + "'");
+    this.expect('punct', ';', `expected ';' before '${this.peek().value || 'end of block'}'`, true);
     return { kind: 'expr', expr, line: t.line };
   }
 
@@ -756,37 +872,544 @@ class Parser {
   }
 }
 
-export function compileArduinoSketch(source: string): CompiledArduinoProgram {
+interface FunctionSignature {
+  minArgs: number;
+  maxArgs: number;
+  returnsValue: boolean;
+}
+
+const BUILTIN_FUNCTION_SIGS: Record<string, FunctionSignature> = {
+  pinMode: { minArgs: 2, maxArgs: 2, returnsValue: false },
+  digitalWrite: { minArgs: 2, maxArgs: 2, returnsValue: false },
+  digitalRead: { minArgs: 1, maxArgs: 1, returnsValue: true },
+  analogWrite: { minArgs: 2, maxArgs: 2, returnsValue: false },
+  analogRead: { minArgs: 1, maxArgs: 1, returnsValue: true },
+  delay: { minArgs: 1, maxArgs: 1, returnsValue: false },
+  delayMicroseconds: { minArgs: 1, maxArgs: 1, returnsValue: false },
+  millis: { minArgs: 0, maxArgs: 0, returnsValue: true },
+  micros: { minArgs: 0, maxArgs: 0, returnsValue: true },
+  pulseIn: { minArgs: 2, maxArgs: 3, returnsValue: true },
+  constrain: { minArgs: 3, maxArgs: 3, returnsValue: true },
+  map: { minArgs: 5, maxArgs: 5, returnsValue: true },
+  abs: { minArgs: 1, maxArgs: 1, returnsValue: true },
+  min: { minArgs: 2, maxArgs: 2, returnsValue: true },
+  max: { minArgs: 2, maxArgs: 2, returnsValue: true },
+  sqrt: { minArgs: 1, maxArgs: 1, returnsValue: true },
+  pow: { minArgs: 2, maxArgs: 2, returnsValue: true },
+  round: { minArgs: 1, maxArgs: 1, returnsValue: true },
+};
+
+const SERIAL_METHOD_SIGS: Record<string, FunctionSignature> = {
+  begin: { minArgs: 1, maxArgs: 1, returnsValue: false },
+  print: { minArgs: 1, maxArgs: 2, returnsValue: true },
+  println: { minArgs: 0, maxArgs: 2, returnsValue: true },
+};
+
+function levenshtein(a: string, b: string): number {
+  const al = a.toLowerCase();
+  const bl = b.toLowerCase();
+  if (al === bl) return 0;
+  const dp: number[] = Array.from({ length: bl.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= al.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= bl.length; j++) {
+      const temp = dp[j];
+      const cost = al[i - 1] === bl[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[bl.length];
+}
+
+function suggestClosest(name: string, candidates: Iterable<string>): string | null {
+  let best: string | null = null;
+  let bestDist = Infinity;
+  const maxDist = name.length <= 3 ? 1 : 2;
+  for (const cand of candidates) {
+    if (cand === name) continue;
+    const dist = levenshtein(name, cand);
+    if (dist === 0) return cand; // exact case-mismatch!
+    if (dist <= maxDist && dist < bestDist) {
+      bestDist = dist;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+function resolveStaticPin(expr: Expr, defines: Record<string, Value>): number | null {
+  if (expr.kind === 'lit' && typeof expr.value === 'number' && Number.isFinite(expr.value)) {
+    return Math.round(expr.value);
+  }
+  if (expr.kind === 'var') {
+    if (expr.name in defines && typeof defines[expr.name] === 'number') {
+      return Math.round(defines[expr.name] as number);
+    }
+    if (expr.name in BUILTIN_CONSTANTS && typeof BUILTIN_CONSTANTS[expr.name] === 'number') {
+      return Math.round(BUILTIN_CONSTANTS[expr.name] as number);
+    }
+  }
+  return null;
+}
+
+/**
+ * Full static semantic checker resembling avr-gcc / Arduino IDE 2.x verification.
+ * Catches typos, undeclared symbols, wrong argument counts, bad Serial methods,
+ * invalid control-flow, and void-value misuse BEFORE upload.
+ */
+function analyzeProgram(
+  globals: VarDeclStmt[],
+  functions: Record<string, FuncDecl>,
+  defines: Record<string, Value>,
+  flagDefines: Set<string>,
+): { errors: CompileDiagnostic[]; warnings: CompileDiagnostic[] } {
+  const errors: CompileDiagnostic[] = [];
+  const warnings: CompileDiagnostic[] = [];
+  const globalVars = new Set<string>();
+  const allFuncs = Object.keys(functions);
+  const allFuncCandidates = [...Object.keys(BUILTIN_FUNCTION_SIGS), ...allFuncs];
+
+  const collectValueCandidates = (scopes: Array<Set<string>>): string[] => {
+    const out: string[] = [
+      ...Object.keys(BUILTIN_CONSTANTS),
+      ...Object.keys(defines),
+      'Serial',
+    ];
+    for (const g of globalVars) out.push(g);
+    for (const s of scopes) {
+      for (const v of s) out.push(v);
+    }
+    return out;
+  };
+
+  const isDeclaredValue = (name: string, scopes: Array<Set<string>>): boolean => {
+    for (let i = scopes.length - 1; i >= 0; i--) {
+      if (scopes[i].has(name)) return true;
+    }
+    return globalVars.has(name) || name in defines || name in BUILTIN_CONSTANTS;
+  };
+
+  const configuredPins = new Set<number>();
+  const writtenLiteralPins: Array<{ pin: number; line: number; op: string }> = [];
+
+  const checkExpr = (
+    expr: Expr,
+    scopes: Array<Set<string>>,
+    needsValue: boolean,
+  ): void => {
+    switch (expr.kind) {
+      case 'lit':
+        return;
+      case 'var': {
+        if (flagDefines.has(expr.name)) {
+          errors.push({
+            line: expr.line,
+            message: `macro '${expr.name}' has no value in #define`,
+          });
+          return;
+        }
+        if (expr.name === 'Serial') {
+          if (needsValue) {
+            errors.push({
+              line: expr.line,
+              message: `'Serial' cannot be used as a value without a method like Serial.begin(9600)`,
+            });
+          }
+          return;
+        }
+        if (!isDeclaredValue(expr.name, scopes)) {
+          if (expr.name in BUILTIN_FUNCTION_SIGS || expr.name in functions) {
+            errors.push({
+              line: expr.line,
+              message: `missing '()' to call function '${expr.name}()'`,
+            });
+          } else {
+            const hint = suggestClosest(expr.name, collectValueCandidates(scopes));
+            errors.push({
+              line: expr.line,
+              message: `'${expr.name}' was not declared in this scope${hint ? `; did you mean '${hint}'?` : ''}`,
+            });
+          }
+        }
+        return;
+      }
+      case 'unary':
+        checkExpr(expr.expr, scopes, true);
+        return;
+      case 'update': {
+        if (expr.name in defines || expr.name in BUILTIN_CONSTANTS) {
+          errors.push({
+            line: expr.line,
+            message: `lvalue required as operand of '${expr.op}' ('${expr.name}' is constant)`,
+          });
+          return;
+        }
+        if (!isDeclaredValue(expr.name, scopes)) {
+          const hint = suggestClosest(expr.name, collectValueCandidates(scopes));
+          errors.push({
+            line: expr.line,
+            message: `'${expr.name}' was not declared in this scope${hint ? `; did you mean '${hint}'?` : ''}`,
+          });
+        }
+        return;
+      }
+      case 'assign': {
+        if (expr.name in defines || expr.name in BUILTIN_CONSTANTS || expr.name in functions || expr.name in BUILTIN_FUNCTION_SIGS) {
+          errors.push({
+            line: expr.line,
+            message: `lvalue required as left operand of assignment ('${expr.name}' is not assignable)`,
+          });
+        } else if (!isDeclaredValue(expr.name, scopes)) {
+          const hint = suggestClosest(expr.name, collectValueCandidates(scopes));
+          errors.push({
+            line: expr.line,
+            message: `'${expr.name}' was not declared in this scope${hint ? `; did you mean '${hint}'?` : ''}`,
+          });
+        }
+        checkExpr(expr.value, scopes, true);
+        return;
+      }
+      case 'ternary':
+        checkExpr(expr.cond, scopes, true);
+        checkExpr(expr.thenExpr, scopes, needsValue);
+        checkExpr(expr.elseExpr, scopes, needsValue);
+        return;
+      case 'binary':
+        checkExpr(expr.left, scopes, true);
+        checkExpr(expr.right, scopes, true);
+        return;
+      case 'call': {
+        // Validate arguments first
+        for (const a of expr.args) {
+          checkExpr(a, scopes, true);
+        }
+
+        // Member call (Serial.*)
+        if (expr.obj !== null) {
+          if (expr.obj !== 'Serial') {
+            const hint = suggestClosest(expr.obj, collectValueCandidates(scopes));
+            errors.push({
+              line: expr.line,
+              message: `'${expr.obj}' was not declared in this scope${hint ? `; did you mean '${hint}'?` : ''}`,
+            });
+            return;
+          }
+          const sig = SERIAL_METHOD_SIGS[expr.name];
+          if (!sig) {
+            const hint = suggestClosest(expr.name, Object.keys(SERIAL_METHOD_SIGS));
+            errors.push({
+              line: expr.line,
+              message: `'class HardwareSerial' has no member named '${expr.name}'${hint ? `; did you mean '${hint}'?` : ''}`,
+            });
+            return;
+          }
+          if (expr.args.length < sig.minArgs) {
+            errors.push({
+              line: expr.line,
+              message: `too few arguments to function 'Serial.${expr.name}()' (expected ${sig.minArgs}, got ${expr.args.length})`,
+            });
+          } else if (expr.args.length > sig.maxArgs) {
+            errors.push({
+              line: expr.line,
+              message: `too many arguments to function 'Serial.${expr.name}()' (expected ${sig.maxArgs}, got ${expr.args.length})`,
+            });
+          }
+          if (needsValue && !sig.returnsValue) {
+            errors.push({ line: expr.line, message: 'void value not ignored as it ought to be' });
+          }
+          return;
+        }
+
+        // Built-in Arduino function
+        const builtin = BUILTIN_FUNCTION_SIGS[expr.name];
+        if (builtin) {
+          if (expr.args.length < builtin.minArgs) {
+            errors.push({
+              line: expr.line,
+              message: `too few arguments to function '${expr.name}()' (expected ${builtin.minArgs}, got ${expr.args.length})`,
+            });
+          } else if (expr.args.length > builtin.maxArgs) {
+            errors.push({
+              line: expr.line,
+              message: `too many arguments to function '${expr.name}()' (expected ${builtin.maxArgs}, got ${expr.args.length})`,
+            });
+          }
+          if (needsValue && !builtin.returnsValue) {
+            errors.push({ line: expr.line, message: 'void value not ignored as it ought to be' });
+          }
+
+          // Realistic Arduino Nano pin diagnostics
+          if (expr.name === 'pinMode' && expr.args.length >= 1) {
+            const p = resolveStaticPin(expr.args[0], defines);
+            if (p !== null) {
+              configuredPins.add(p);
+              if (p < 0 || p > 21) {
+                warnings.push({
+                  line: expr.line,
+                  message: `pin ${p} is out of range for Arduino Nano (valid: 0–13, A0–A7)`,
+                });
+              }
+            }
+          } else if (expr.name === 'digitalWrite' && expr.args.length >= 1) {
+            const p = resolveStaticPin(expr.args[0], defines);
+            if (p !== null) {
+              writtenLiteralPins.push({ pin: p, line: expr.line, op: 'digitalWrite' });
+              if (p < 0 || p > 21) {
+                warnings.push({
+                  line: expr.line,
+                  message: `pin ${p} is out of range for Arduino Nano (valid: 0–13, A0–A7)`,
+                });
+              }
+            }
+          } else if (expr.name === 'analogWrite' && expr.args.length >= 1) {
+            const p = resolveStaticPin(expr.args[0], defines);
+            if (p !== null) {
+              writtenLiteralPins.push({ pin: p, line: expr.line, op: 'analogWrite' });
+              if (p < 0 || p > 21) {
+                warnings.push({
+                  line: expr.line,
+                  message: `pin ${p} is out of range for Arduino Nano (valid: 0–13, A0–A7)`,
+                });
+              } else if (!ARDUINO_PWM_PINS.has(p)) {
+                warnings.push({
+                  line: expr.line,
+                  message: `pin ${p} does not support hardware PWM on Arduino Nano (PWM pins: 3, 5, 6, 9, 10, 11)`,
+                });
+              }
+            }
+          }
+          return;
+        }
+
+        // User-defined function
+        const fn = functions[expr.name];
+        if (fn) {
+          if (expr.args.length < fn.params.length) {
+            errors.push({
+              line: expr.line,
+              message: `too few arguments to function '${expr.name}()' (expected ${fn.params.length}, got ${expr.args.length})`,
+            });
+          } else if (expr.args.length > fn.params.length) {
+            errors.push({
+              line: expr.line,
+              message: `too many arguments to function '${expr.name}()' (expected ${fn.params.length}, got ${expr.args.length})`,
+            });
+          }
+          if (needsValue && fn.returnType.trim() === 'void') {
+            errors.push({ line: expr.line, message: 'void value not ignored as it ought to be' });
+          }
+          return;
+        }
+
+        // Calling a variable as a function vs unknown / misspelled function
+        if (isDeclaredValue(expr.name, scopes)) {
+          errors.push({
+            line: expr.line,
+            message: `'${expr.name}' cannot be used as a function`,
+          });
+        } else {
+          const hint = suggestClosest(expr.name, allFuncCandidates);
+          errors.push({
+            line: expr.line,
+            message: `'${expr.name}' was not declared in this scope${hint ? `; did you mean '${hint}'?` : ''}`,
+          });
+        }
+        return;
+      }
+    }
+  };
+
+  const checkStmt = (
+    stmt: Stmt,
+    scopes: Array<Set<string>>,
+    currentFn: FuncDecl,
+    loopDepth: number,
+  ): void => {
+    switch (stmt.kind) {
+      case 'empty':
+        return;
+      case 'vardecl': {
+        if (stmt.init) {
+          checkExpr(stmt.init, scopes, true);
+        }
+        const curScope = scopes[scopes.length - 1];
+        if (curScope.has(stmt.name)) {
+          errors.push({ line: stmt.line, message: `redeclaration of '${stmt.varType} ${stmt.name}'` });
+        } else {
+          curScope.add(stmt.name);
+        }
+        return;
+      }
+      case 'block': {
+        const inner = new Set<string>();
+        const nextScopes = [...scopes, inner];
+        for (const s of stmt.body) {
+          checkStmt(s, nextScopes, currentFn, loopDepth);
+        }
+        return;
+      }
+      case 'expr':
+        checkExpr(stmt.expr, scopes, false);
+        return;
+      case 'if':
+        checkExpr(stmt.cond, scopes, true);
+        checkStmt(stmt.thenBranch, scopes, currentFn, loopDepth);
+        if (stmt.elseBranch) checkStmt(stmt.elseBranch, scopes, currentFn, loopDepth);
+        return;
+      case 'while':
+        checkExpr(stmt.cond, scopes, true);
+        checkStmt(stmt.body, scopes, currentFn, loopDepth + 1);
+        return;
+      case 'dowhile':
+        checkStmt(stmt.body, scopes, currentFn, loopDepth + 1);
+        checkExpr(stmt.cond, scopes, true);
+        return;
+      case 'for': {
+        const loopScope = new Set<string>();
+        const nextScopes = [...scopes, loopScope];
+        if (stmt.init) checkStmt(stmt.init, nextScopes, currentFn, loopDepth + 1);
+        if (stmt.cond) checkExpr(stmt.cond, nextScopes, true);
+        if (stmt.update) checkExpr(stmt.update, nextScopes, false);
+        checkStmt(stmt.body, nextScopes, currentFn, loopDepth + 1);
+        return;
+      }
+      case 'return': {
+        const isVoid = currentFn.returnType.trim() === 'void';
+        if (isVoid && stmt.value !== null) {
+          errors.push({
+            line: stmt.line,
+            message: `return-statement with a value, in function returning 'void'`,
+          });
+        } else if (!isVoid && stmt.value === null) {
+          errors.push({
+            line: stmt.line,
+            message: `return-statement with no value, in function returning '${currentFn.returnType}'`,
+          });
+        }
+        if (stmt.value) {
+          checkExpr(stmt.value, scopes, true);
+        }
+        return;
+      }
+      case 'break':
+        if (loopDepth === 0) {
+          errors.push({ line: stmt.line, message: 'break statement not within loop' });
+        }
+        return;
+      case 'continue':
+        if (loopDepth === 0) {
+          errors.push({ line: stmt.line, message: 'continue statement not within loop' });
+        }
+        return;
+    }
+  };
+
+  // Validate global variables in declaration order
+  for (const g of globals) {
+    if (g.init) {
+      checkExpr(g.init, [], true);
+    }
+    if (globalVars.has(g.name)) {
+      errors.push({ line: g.line, message: `redefinition of '${g.varType} ${g.name}'` });
+    } else {
+      globalVars.add(g.name);
+    }
+  }
+
+  // Validate every function body
+  for (const fn of Object.values(functions)) {
+    const paramScope = new Set<string>();
+    for (const p of fn.params) {
+      if (paramScope.has(p.name)) {
+        errors.push({ line: fn.line, message: `redefinition of parameter '${p.name}'` });
+      } else {
+        paramScope.add(p.name);
+      }
+    }
+    for (const s of fn.body) {
+      checkStmt(s, [paramScope], fn, 0);
+    }
+  }
+
+  // Warn once per literal pin written without pinMode(..., OUTPUT)
+  const warnedPins = new Set<number>();
+  for (const entry of writtenLiteralPins) {
+    if (!configuredPins.has(entry.pin) && entry.pin >= 0 && entry.pin <= 21 && !warnedPins.has(entry.pin)) {
+      warnedPins.add(entry.pin);
+      warnings.push({
+        line: entry.line,
+        message: `${entry.op}() used on pin ${entry.pin} without pinMode(${entry.pin}, OUTPUT)`,
+      });
+    }
+  }
+
+  errors.sort((a, b) => a.line - b.line);
+  warnings.sort((a, b) => a.line - b.line);
+  return { errors, warnings };
+}
+
+export function compileArduinoSketch(
+  source: string,
+  filename = 'sketch.ino',
+): CompiledArduinoProgram {
   const diagnostics: CompileDiagnostic[] = [];
-  const { cleaned, defines } = preprocessSource(source);
+  const warnings: CompileDiagnostic[] = [];
+  const { cleaned, defines, flagDefines, errors: ppErrors, warnings: ppWarnings } = preprocessSource(source);
+  diagnostics.push(...ppErrors);
+  warnings.push(...ppWarnings);
+
+  const buildErrorResult = (
+    globals: VarDeclStmt[] = [],
+    functions: Record<string, FuncDecl> = {},
+  ): CompiledArduinoProgram => {
+    diagnostics.sort((a, b) => a.line - b.line);
+    return {
+      ok: false,
+      diagnostics,
+      warnings,
+      filename,
+      flashBytes: 0,
+      sramBytes: 0,
+      compileLog: [
+        'Using board: Arduino Nano (ATmega328P, Old Bootloader)',
+        ...warnings.map((w) => `${filename}:${w.line}: warning: ${w.message}`),
+        ...diagnostics.map((d) => `${filename}:${d.line}: error: ${d.message}`),
+        'exit status 1',
+        `Compilation error: ${diagnostics[0]?.message ?? 'unknown error'}`,
+      ],
+      defines,
+      globals,
+      functions,
+    };
+  };
 
   try {
     const tokens = tokenize(cleaned);
     const parser = new Parser(tokens);
     const { globals, functions } = parser.parseProgram();
 
+    // Run full semantic validation BEFORE checking setup()/loop() so typos inside setup() also appear
+    const sem = analyzeProgram(globals, functions, defines, flagDefines);
+    diagnostics.push(...sem.errors);
+    warnings.push(...sem.warnings);
+
     if (!functions.setup) {
-      diagnostics.push({ line: 1, message: "undefined reference to 'setup()' — setiap sketch Arduino wajib memiliki void setup() {}" });
+      diagnostics.push({
+        line: 1,
+        message: "undefined reference to 'setup' — setiap sketch Arduino wajib memiliki void setup() {}",
+      });
     }
     if (!functions.loop) {
-      diagnostics.push({ line: 1, message: "undefined reference to 'loop()' — setiap sketch Arduino wajib memiliki void loop() {}" });
+      diagnostics.push({
+        line: 1,
+        message: "undefined reference to 'loop' — setiap sketch Arduino wajib memiliki void loop() {}",
+      });
     }
 
     if (diagnostics.length > 0) {
-      return {
-        ok: false,
-        diagnostics,
-        flashBytes: 0,
-        sramBytes: 0,
-        compileLog: [
-          'Using board: Arduino Nano (ATmega328P, Old Bootloader)',
-          ...diagnostics.map((d) => `sketch.ino:${d.line}: error: ${d.message}`),
-          'exit status 1',
-        ],
-        defines,
-        globals,
-        functions,
-      };
+      return buildErrorResult(globals, functions);
     }
 
     const baseFlash = 1480;
@@ -799,10 +1422,13 @@ export function compileArduinoSketch(source: string): CompiledArduinoProgram {
     return {
       ok: true,
       diagnostics: [],
+      warnings,
+      filename,
       flashBytes,
       sramBytes,
       compileLog: [
         'Compiling sketch for Arduino Nano (ATmega328P)...',
+        ...warnings.map((w) => `${filename}:${w.line}: warning: ${w.message}`),
         `Sketch uses ${flashBytes} bytes (${flashPct}%) of program storage space. Maximum is 30720 bytes.`,
         `Global variables use ${sramBytes} bytes (${sramPct}%) of dynamic memory, leaving ${2048 - sramBytes} bytes for local variables. Maximum is 2048 bytes.`,
       ],
@@ -815,24 +1441,15 @@ export function compileArduinoSketch(source: string): CompiledArduinoProgram {
       typeof err === 'object' && err !== null && 'message' in err
         ? { line: Number((err as { line?: number }).line ?? 1), message: String((err as { message: unknown }).message) }
         : { line: 1, message: String(err) };
-    return {
-      ok: false,
-      diagnostics: [diag],
-      flashBytes: 0,
-      sramBytes: 0,
-      compileLog: [
-        'Using board: Arduino Nano (ATmega328P)',
-        `sketch.ino:${diag.line}: error: ${diag.message}`,
-        'exit status 1',
-      ],
-      defines,
-      globals: [],
-      functions: {},
-    };
+    diagnostics.push(diag);
+    return buildErrorResult([], {});
   }
 }
 
-export function createArduinoRuntime(program: CompiledArduinoProgram): ArduinoRuntime {
+export function createArduinoRuntime(
+  program: CompiledArduinoProgram,
+  pinout: ArduinoPinoutConfig = ARDUINO_PINOUT,
+): ArduinoRuntime {
   const rt: ArduinoRuntime = {
     program,
     phase: program.ok ? 'setup' : 'error',
@@ -850,6 +1467,7 @@ export function createArduinoRuntime(program: CompiledArduinoProgram): ArduinoRu
     globalsEnv: new Map<string, Value>(),
     gen: null,
     sensorsRef: { leftCm: 100, frontCm: 100, rightCm: 100 },
+    pinout: { ...pinout },
   };
 
   if (program.ok) {
@@ -1011,12 +1629,28 @@ function* evalExprGen(
           rt.baudRate = Math.round(toNum(argVals[0] ?? 9600));
           return 0;
         }
+        const formatSerialArg = (vals: Value[]): string => {
+          if (vals.length === 0) return '';
+          if (vals.length === 1) return String(vals[0]);
+          const first = vals[0];
+          const second = Math.round(toNum(vals[1]));
+          if (typeof first === 'number') {
+            if (Number.isInteger(first)) {
+              if (second === 16) return first.toString(16).toUpperCase();
+              if (second === 2) return first.toString(2);
+              if (second === 8) return first.toString(8);
+              if (second === 10) return first.toString(10);
+            }
+            if (second >= 0 && second <= 6) return first.toFixed(second);
+          }
+          return String(first);
+        };
         if (expr.name === 'print') {
-          appendSerial(rt, argVals.map(String).join(''), false);
+          appendSerial(rt, formatSerialArg(argVals), false);
           return 0;
         }
         if (expr.name === 'println') {
-          appendSerial(rt, argVals.map(String).join(''), true);
+          appendSerial(rt, formatSerialArg(argVals), true);
           return 0;
         }
         return 0;
@@ -1067,9 +1701,9 @@ function* evalExprGen(
         case 'pulseIn': {
           const echoPin = Math.round(toNum(argVals[0]));
           let cm = 150;
-          if (echoPin === ARDUINO_PINOUT.ECHO_LEFT) cm = rt.sensorsRef.leftCm;
-          else if (echoPin === ARDUINO_PINOUT.ECHO_FRONT) cm = rt.sensorsRef.frontCm;
-          else if (echoPin === ARDUINO_PINOUT.ECHO_RIGHT) cm = rt.sensorsRef.rightCm;
+          if (echoPin === rt.pinout.ECHO_LEFT) cm = rt.sensorsRef.leftCm;
+          else if (echoPin === rt.pinout.ECHO_FRONT) cm = rt.sensorsRef.frontCm;
+          else if (echoPin === rt.pinout.ECHO_RIGHT) cm = rt.sensorsRef.rightCm;
           // Standard HC-SR04 echo duration: distanceCm * 58 microseconds
           return Math.round(clamp(cm, 2, 250) * 58);
         }

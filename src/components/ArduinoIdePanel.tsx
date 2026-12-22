@@ -1,7 +1,9 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Blocks,
   Check,
+  Code2,
   CopyPlus,
   Cpu,
   Download,
@@ -16,18 +18,30 @@ import {
   Play,
   RotateCcw,
   Save,
+  SlidersHorizontal,
   Square,
   Terminal,
   Trash2,
 } from 'lucide-react';
-import { ARDUINO_PINOUT, ARDUINO_SKETCH_PRESETS } from '../sim/arduinoSketches';
+import {
+  ARDUINO_SKETCH_PRESETS,
+  AVAILABLE_NANO_PINS,
+  DEFAULT_ARDUINO_PINOUT,
+  formatNanoPinLabel,
+  formatNanoPinShort,
+  isSamePinout,
+  validatePinoutConfig,
+  type ArduinoPinoutConfig,
+} from '../sim/arduinoSketches';
 import type { CompileDiagnostic } from '../sim/arduinoEngine';
 import {
   MAX_SAVED_SKETCHES,
   sanitizeInoFilename,
   type SavedSketchFile,
 } from '../sim/sketchStorage';
+import type { ScratchWorkspace } from '../sim/scratchBlocks';
 import type { ArduinoUiStatus } from '../three/RobotStage';
+import { ScratchBlockEditor } from './ScratchBlockEditor';
 
 interface ArduinoIdePanelProps {
   open: boolean;
@@ -60,6 +74,12 @@ interface ArduinoIdePanelProps {
   compileOk: boolean | null;
   diagnostics: CompileDiagnostic[];
   arduinoStatus: ArduinoUiStatus | null;
+  pinout: ArduinoPinoutConfig;
+  onApplyPinout: (next: ArduinoPinoutConfig) => void;
+  editorMode: 'code' | 'blocks';
+  onChangeEditorMode: (mode: 'code' | 'blocks') => void;
+  scratchWorkspace: ScratchWorkspace;
+  onChangeScratchWorkspace: (ws: ScratchWorkspace) => void;
   isFloating: boolean;
   onToggleFloating: () => void;
 }
@@ -123,17 +143,59 @@ function highlightArduinoLine(line: string): string {
   return result || '&nbsp;';
 }
 
-const PINOUT_ROWS = [
-  { nanoPin: 'D5 (~PWM)', pinNum: ARDUINO_PINOUT.ENA, target: 'L298N ENA', wire: '#f97316', role: 'Speed Kiri (0–255)' },
-  { nanoPin: 'D7', pinNum: ARDUINO_PINOUT.IN1, target: 'L298N IN1', wire: '#eab308', role: 'Arah Kiri A (+)' },
-  { nanoPin: 'D8', pinNum: ARDUINO_PINOUT.IN2, target: 'L298N IN2', wire: '#22c55e', role: 'Arah Kiri B (-)' },
-  { nanoPin: 'D6 (~PWM)', pinNum: ARDUINO_PINOUT.ENB, target: 'L298N ENB', wire: '#22d3ee', role: 'Speed Kanan (0–255)' },
-  { nanoPin: 'D9 (~PWM)', pinNum: ARDUINO_PINOUT.IN3, target: 'L298N IN3', wire: '#3b82f6', role: 'Arah Kanan A (+)' },
-  { nanoPin: 'D10 (~PWM)', pinNum: ARDUINO_PINOUT.IN4, target: 'L298N IN4', wire: '#a855f7', role: 'Arah Kanan B (-)' },
-  { nanoPin: 'D13 (LED)', pinNum: ARDUINO_PINOUT.LED_BUILTIN, target: 'Board LED L', wire: '#facc15', role: 'Built-in LED' },
-  { nanoPin: 'D2 / D3', pinNum: ARDUINO_PINOUT.ECHO_LEFT, target: 'HC-SR04 Left', wire: '#38bdf8', role: 'Trig D2 · Echo D3' },
-  { nanoPin: 'D4 / D11', pinNum: ARDUINO_PINOUT.ECHO_FRONT, target: 'HC-SR04 Front', wire: '#2dd4bf', role: 'Trig D4 · Echo D11' },
-  { nanoPin: 'D12 / A0', pinNum: ARDUINO_PINOUT.ECHO_RIGHT, target: 'HC-SR04 Right', wire: '#818cf8', role: 'Trig D12 · Echo A0' },
+function buildPinoutRows(pinout: ArduinoPinoutConfig) {
+  return [
+    { nanoPin: formatNanoPinLabel(pinout.ENA), pinNum: pinout.ENA, target: 'L298N ENA', wire: '#f97316' },
+    { nanoPin: formatNanoPinLabel(pinout.IN1), pinNum: pinout.IN1, target: 'L298N IN1', wire: '#eab308' },
+    { nanoPin: formatNanoPinLabel(pinout.IN2), pinNum: pinout.IN2, target: 'L298N IN2', wire: '#22c55e' },
+    { nanoPin: formatNanoPinLabel(pinout.ENB), pinNum: pinout.ENB, target: 'L298N ENB', wire: '#22d3ee' },
+    { nanoPin: formatNanoPinLabel(pinout.IN3), pinNum: pinout.IN3, target: 'L298N IN3', wire: '#3b82f6' },
+    { nanoPin: formatNanoPinLabel(pinout.IN4), pinNum: pinout.IN4, target: 'L298N IN4', wire: '#a855f7' },
+    { nanoPin: formatNanoPinLabel(pinout.LED_BUILTIN), pinNum: pinout.LED_BUILTIN, target: 'Board LED L', wire: '#facc15' },
+    {
+      nanoPin: `${formatNanoPinShort(pinout.TRIG_LEFT)} / ${formatNanoPinShort(pinout.ECHO_LEFT)}`,
+      pinNum: pinout.ECHO_LEFT,
+      target: 'HC-SR04 Left',
+      wire: '#38bdf8',
+    },
+    {
+      nanoPin: `${formatNanoPinShort(pinout.TRIG_FRONT)} / ${formatNanoPinShort(pinout.ECHO_FRONT)}`,
+      pinNum: pinout.ECHO_FRONT,
+      target: 'HC-SR04 Front',
+      wire: '#2dd4bf',
+    },
+    {
+      nanoPin: `${formatNanoPinShort(pinout.TRIG_RIGHT)} / ${formatNanoPinShort(pinout.ECHO_RIGHT)}`,
+      pinNum: pinout.ECHO_RIGHT,
+      target: 'HC-SR04 Right',
+      wire: '#818cf8',
+    },
+  ];
+}
+
+const SINGLE_PIN_EDIT_FIELDS: Array<{
+  key: keyof ArduinoPinoutConfig;
+  target: string;
+  wire: string;
+}> = [
+  { key: 'ENA', target: 'L298N ENA', wire: '#f97316' },
+  { key: 'IN1', target: 'L298N IN1', wire: '#eab308' },
+  { key: 'IN2', target: 'L298N IN2', wire: '#22c55e' },
+  { key: 'ENB', target: 'L298N ENB', wire: '#22d3ee' },
+  { key: 'IN3', target: 'L298N IN3', wire: '#3b82f6' },
+  { key: 'IN4', target: 'L298N IN4', wire: '#a855f7' },
+  { key: 'LED_BUILTIN', target: 'Board LED L', wire: '#facc15' },
+];
+
+const SENSOR_PAIR_EDIT_FIELDS: Array<{
+  label: string;
+  trigKey: keyof ArduinoPinoutConfig;
+  echoKey: keyof ArduinoPinoutConfig;
+  wire: string;
+}> = [
+  { label: 'HC-SR04 Left', trigKey: 'TRIG_LEFT', echoKey: 'ECHO_LEFT', wire: '#38bdf8' },
+  { label: 'HC-SR04 Front', trigKey: 'TRIG_FRONT', echoKey: 'ECHO_FRONT', wire: '#2dd4bf' },
+  { label: 'HC-SR04 Right', trigKey: 'TRIG_RIGHT', echoKey: 'ECHO_RIGHT', wire: '#818cf8' },
 ];
 
 export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
@@ -167,6 +229,12 @@ export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
   compileOk,
   diagnostics,
   arduinoStatus,
+  pinout,
+  onApplyPinout,
+  editorMode,
+  onChangeEditorMode,
+  scratchWorkspace,
+  onChangeScratchWorkspace,
   isFloating,
   onToggleFloating,
 }) => {
@@ -174,6 +242,23 @@ export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
   const [expanded, setExpanded] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(filename);
+  const [editingPinout, setEditingPinout] = useState(false);
+  const [draftPinout, setDraftPinout] = useState<ArduinoPinoutConfig>(pinout);
+
+  const isCustomPinout = useMemo(() => !isSamePinout(pinout, DEFAULT_ARDUINO_PINOUT), [pinout]);
+  const pinoutRows = useMemo(() => buildPinoutRows(pinout), [pinout]);
+  const draftValidation = useMemo(() => validatePinoutConfig(draftPinout), [draftPinout]);
+
+  const openPinoutEditor = () => {
+    setDraftPinout({ ...pinout });
+    setEditingPinout(true);
+  };
+
+  const applyDraftPinout = () => {
+    if (!draftValidation.valid) return;
+    onApplyPinout(draftPinout);
+    setEditingPinout(false);
+  };
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const highlightRef = useRef<HTMLPreElement | null>(null);
@@ -240,6 +325,23 @@ export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
     }
   };
 
+  const jumpToLine = (lineNum: number) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const targetIdx = Math.max(0, Math.min(lines.length - 1, lineNum - 1));
+    let charOffset = 0;
+    for (let i = 0; i < targetIdx; i++) {
+      charOffset += lines[i].length + 1;
+    }
+    const lineEnd = charOffset + lines[targetIdx].length;
+    ta.focus();
+    ta.setSelectionRange(charOffset, lineEnd);
+    const lineHeight = 11.5 * 1.55;
+    ta.scrollTop = Math.max(0, targetIdx * lineHeight - ta.clientHeight * 0.35);
+    if (highlightRef.current) highlightRef.current.scrollTop = ta.scrollTop;
+    if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop;
+  };
+
   if (!open) {
     return (
       <button
@@ -263,7 +365,7 @@ export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
       aria-label="Arduino IDE Code Editor"
       data-testid="arduino-ide-panel"
       className={`pointer-events-auto flex flex-col rounded-2xl overflow-hidden bg-[#0e1518] border border-[#00979D]/45 shadow-2xl transition-[width] duration-200 max-h-[54vh] md:max-h-full w-full ${
-        expanded ? 'md:w-[620px] lg:w-[700px]' : 'md:w-[488px] lg:w-[552px]'
+        expanded ? 'md:w-[620px] lg:w-[700px]' : 'md:w-[488px] lg:w-[518px]'
       }`}
     >
       {/* Arduino IDE 2.x Top Toolbar */}
@@ -440,10 +542,10 @@ export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
         </div>
       </div>
 
-      {/* Sketch Tab Strip (Editable Filename) + Saved/Template Picker + Delete + Float Toggle */}
-      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#0a1114] border-b border-white/10 shrink-0">
+      {/* Sketch Tab Strip (Editable Filename) + Saved/Template Picker + Mode Switcher + Float Toggle */}
+      <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5 bg-[#0a1114] border-b border-white/10 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 px-2 py-1 rounded-t-md bg-[#0e1518] border-t-2 border-t-[#00979D] border-x border-white/10 text-[10.5px] font-mono text-slate-100 whitespace-nowrap shrink-0 max-w-[180px]">
+          <div className="flex items-center gap-1.5 px-2 py-1 rounded-t-md bg-[#0e1518] border-t-2 border-t-[#00979D] border-x border-white/10 text-[10.5px] font-mono text-slate-100 whitespace-nowrap shrink-0 max-w-[148px]">
             <FileCode2 className="h-3 w-3 text-[#2dd4bf] shrink-0" />
             {editingName ? (
               <input
@@ -463,7 +565,7 @@ export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
                 }}
                 aria-label="Ubah Nama File Sketch"
                 data-testid="rename-sketch-input"
-                className="w-[125px] bg-[#080f12] text-[#5eead4] border border-[#00979D] rounded px-1 py-0 text-[10.5px] font-mono focus:outline-none"
+                className="w-[105px] bg-[#080f12] text-[#5eead4] border border-[#00979D] rounded px-1 py-0 text-[10.5px] font-mono focus:outline-none"
               />
             ) : (
               <button
@@ -486,154 +588,215 @@ export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
             )}
           </div>
 
-          <select
-            aria-label="Pilih Contoh Sketch Arduino"
-            data-testid="arduino-sketch-select"
-            value={selectedPresetId}
-            onChange={(e) => {
-              setEditingName(false);
-              onSelectPreset(e.target.value);
-            }}
-            className="flex-1 min-w-0 rounded-md bg-[#121d21] border border-white/15 px-2 py-0.5 text-[10px] font-mono text-slate-200 focus:outline-none focus:border-[#00979D] cursor-pointer"
-          >
-            {savedSketches.length > 0 && (
-              <optgroup
-                label={`File Tersimpan (${savedSketches.length}/${MAX_SAVED_SKETCHES})`}
-                className="bg-[#0e1518] text-[#5eead4]"
+          {editorMode === 'code' && (
+            <>
+              <select
+                aria-label="Pilih Contoh Sketch Arduino"
+                data-testid="arduino-sketch-select"
+                value={selectedPresetId}
+                onChange={(e) => {
+                  setEditingName(false);
+                  onSelectPreset(e.target.value);
+                }}
+                className="flex-1 min-w-0 rounded-md bg-[#121d21] border border-white/15 px-1.5 py-0.5 text-[10px] font-mono text-slate-200 focus:outline-none focus:border-[#00979D] cursor-pointer"
               >
-                {savedSketches.map((s) => (
-                  <option key={s.id} value={s.id} className="bg-[#0e1518] text-slate-100">
-                    {s.filename}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-            <optgroup label="Template & Contoh" className="bg-[#0e1518] text-slate-400">
-              {ARDUINO_SKETCH_PRESETS.map((p) => (
-                <option key={p.id} value={p.id} className="bg-[#0e1518] text-slate-100">
-                  {p.name}
-                </option>
-              ))}
-            </optgroup>
-          </select>
+                {savedSketches.length > 0 && (
+                  <optgroup
+                    label={`File Tersimpan (${savedSketches.length}/${MAX_SAVED_SKETCHES})`}
+                    className="bg-[#0e1518] text-[#5eead4]"
+                  >
+                    {savedSketches.map((s) => (
+                      <option key={s.id} value={s.id} className="bg-[#0e1518] text-slate-100">
+                        {s.filename}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                <optgroup label="Template & Contoh" className="bg-[#0e1518] text-slate-400">
+                  {ARDUINO_SKETCH_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id} className="bg-[#0e1518] text-slate-100">
+                      {p.name}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
 
-          {isActiveSavedFile && (
-            <button
-              type="button"
-              onClick={() => onDeleteSketch(selectedPresetId)}
-              title={`Hapus file ${filename}`}
-              aria-label="Delete Saved Sketch"
-              data-testid="delete-arduino-sketch"
-              className="flex h-6 w-6 items-center justify-center rounded-md bg-[#121d21] border border-white/15 text-slate-400 hover:text-rose-300 hover:border-rose-400/50 hover:bg-rose-500/15 transition-colors cursor-pointer shrink-0"
-            >
-              <Trash2 className="h-3 w-3" />
-            </button>
+              {isActiveSavedFile && (
+                <button
+                  type="button"
+                  onClick={() => onDeleteSketch(selectedPresetId)}
+                  title={`Hapus file ${filename}`}
+                  aria-label="Delete Saved Sketch"
+                  data-testid="delete-arduino-sketch"
+                  className="flex h-6 w-6 items-center justify-center rounded-md bg-[#121d21] border border-white/15 text-slate-400 hover:text-rose-300 hover:border-rose-400/50 hover:bg-rose-500/15 transition-colors cursor-pointer shrink-0"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              )}
+            </>
+          )}
+          {editorMode === 'blocks' && (
+            <span className="hidden sm:inline-flex flex-1 min-w-0 truncate text-[9.5px] font-mono text-slate-400 px-1">
+              Scratch Blocks → Auto C++
+            </span>
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={onToggleFloating}
-          title="Angkat robot untuk uji arah putar roda CW/CCW di udara"
-          className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-            isFloating
-              ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-300'
-              : 'bg-[#121d21] border-white/15 text-slate-300 hover:text-white'
-          }`}
-        >
-          {isFloating ? 'Float: ON' : 'Ground'}
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          {/* Code vs Scratch Blocks Switcher */}
+          <div
+            role="group"
+            aria-label="Mode Editor Pemrograman"
+            className="flex items-center rounded-md bg-[#121d21] border border-white/15 p-0.5 shrink-0"
+          >
+            <button
+              type="button"
+              data-testid="ide-mode-code"
+              onClick={() => onChangeEditorMode('code')}
+              title="Editor Kode C++ Arduino (.ino)"
+              className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[9.5px] font-medium transition-colors cursor-pointer ${
+                editorMode === 'code'
+                  ? 'bg-[#00979D] text-slate-950 font-semibold'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Code2 className="h-2.5 w-2.5" />
+              <span>Code</span>
+            </button>
+            <button
+              type="button"
+              data-testid="ide-mode-blocks"
+              onClick={() => onChangeEditorMode('blocks')}
+              title="Block Programming gaya Scratch"
+              className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[9.5px] font-medium transition-colors cursor-pointer ${
+                editorMode === 'blocks'
+                  ? 'bg-[#2563eb] text-white font-semibold'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Blocks className="h-2.5 w-2.5" />
+              <span>Blocks</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleFloating}
+            title="Angkat robot untuk uji arah putar roda CW/CCW di udara"
+            className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              isFloating
+                ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-300'
+                : 'bg-[#121d21] border-white/15 text-slate-300 hover:text-white'
+            }`}
+          >
+            {isFloating ? 'Float: ON' : 'Ground'}
+          </button>
+        </div>
       </div>
 
-      {/* Syntax-Highlighted Code Editor Body */}
-      <div className="relative flex-1 min-h-[175px] flex overflow-hidden bg-[#0c1316]">
-        {/* Line Numbers Gutter */}
-        <div
-          ref={gutterRef}
-          aria-hidden="true"
-          className="w-10 shrink-0 overflow-hidden bg-[#090f12] border-r border-white/10 py-2 px-1 text-right font-mono text-[11.5px] leading-[1.55] select-none"
-        >
-          {lines.map((_, idx) => {
-            const ln = idx + 1;
-            const isErr = errorLines.has(ln);
-            const isAct = ln === activeLine;
-            return (
-              <div
-                key={ln}
-                className={`pr-1.5 rounded-sm ${
-                  isErr
-                    ? 'bg-rose-500/25 text-rose-300 font-semibold'
-                    : isAct
-                      ? 'bg-[#00979D]/30 text-[#5eead4] font-semibold'
-                      : 'text-slate-600'
-                }`}
-              >
-                {ln}
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Highlighted Overlay + Transparent Editable Textarea */}
-        <div className="relative flex-1 min-w-0 overflow-hidden">
-          <pre
-            ref={highlightRef}
+      {/* Main Editor Body: Scratch Block Workspace OR Syntax-Highlighted Code Editor */}
+      {editorMode === 'blocks' ? (
+        <ScratchBlockEditor
+          workspace={scratchWorkspace}
+          onChangeWorkspace={onChangeScratchWorkspace}
+        />
+      ) : (
+        <div className="relative flex-1 min-h-[175px] flex overflow-hidden bg-[#0c1316]">
+          {/* Line Numbers Gutter */}
+          <div
+            ref={gutterRef}
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 m-0 py-2 px-3 overflow-hidden font-mono [font-variant-ligatures:none] text-[11.5px] leading-[1.55] whitespace-pre"
+            className="w-10 shrink-0 overflow-hidden bg-[#090f12] border-r border-white/10 py-2 px-1 text-right font-mono text-[11.5px] leading-[1.55] select-none"
           >
-            {highlightedLines.map((html, idx) => {
+            {lines.map((_, idx) => {
               const ln = idx + 1;
               const isErr = errorLines.has(ln);
               const isAct = ln === activeLine;
               return (
                 <div
                   key={ln}
-                  className={
+                  className={`pr-1.5 rounded-sm ${
                     isErr
-                      ? 'bg-rose-500/15 -mx-3 px-3'
+                      ? 'bg-rose-500/25 text-rose-300 font-semibold'
                       : isAct
-                        ? 'bg-[#00979D]/15 -mx-3 px-3'
-                        : ''
-                  }
-                  dangerouslySetInnerHTML={{ __html: html }}
-                />
+                        ? 'bg-[#00979D]/30 text-[#5eead4] font-semibold'
+                        : 'text-slate-600'
+                  }`}
+                >
+                  {ln}
+                </div>
               );
             })}
-          </pre>
+          </div>
 
-          <textarea
-            ref={textareaRef}
-            aria-label="Arduino Sketch Code Editor"
-            data-testid="arduino-code-editor"
-            value={code}
-            onChange={(e) => onChangeCode(e.target.value)}
-            onScroll={handleScrollSync}
-            onKeyDown={handleKeyDown}
-            spellCheck={false}
-            autoCapitalize="off"
-            autoComplete="off"
-            autoCorrect="off"
-            wrap="off"
-            className="relative z-10 w-full h-full resize-none bg-transparent py-2 px-3 font-mono [font-variant-ligatures:none] text-[11.5px] leading-[1.55] text-transparent caret-[#5eead4] selection:bg-[#00979D]/40 focus:outline-none overflow-auto cyprox-scroll whitespace-pre"
-          />
+          {/* Highlighted Overlay + Transparent Editable Textarea */}
+          <div className="relative flex-1 min-w-0 overflow-hidden">
+            <pre
+              ref={highlightRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 m-0 py-2 px-3 overflow-hidden font-mono [font-variant-ligatures:none] text-[11.5px] leading-[1.55] whitespace-pre"
+            >
+              {highlightedLines.map((html, idx) => {
+                const ln = idx + 1;
+                const isErr = errorLines.has(ln);
+                const isAct = ln === activeLine;
+                return (
+                  <div
+                    key={ln}
+                    className={
+                      isErr
+                        ? 'bg-rose-500/15 -mx-3 px-3'
+                        : isAct
+                          ? 'bg-[#00979D]/15 -mx-3 px-3'
+                          : ''
+                    }
+                    dangerouslySetInnerHTML={{ __html: html }}
+                  />
+                );
+              })}
+            </pre>
+
+            <textarea
+              ref={textareaRef}
+              aria-label="Arduino Sketch Code Editor"
+              data-testid="arduino-code-editor"
+              value={code}
+              onChange={(e) => onChangeCode(e.target.value)}
+              onScroll={handleScrollSync}
+              onKeyDown={handleKeyDown}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoComplete="off"
+              autoCorrect="off"
+              wrap="off"
+              className="relative z-10 w-full h-full resize-none bg-transparent py-2 px-3 font-mono [font-variant-ligatures:none] text-[11.5px] leading-[1.55] text-transparent caret-[#5eead4] selection:bg-[#00979D]/40 focus:outline-none overflow-auto cyprox-scroll whitespace-pre"
+            />
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Bottom Dock: Output | Serial Monitor | Live Pinout */}
-      <div className="h-[168px] shrink-0 flex flex-col border-t border-[#00979D]/30 bg-[#080d10]">
+      <div
+        className={`shrink-0 flex flex-col border-t border-[#00979D]/30 bg-[#080d10] transition-[height] duration-150 ${
+          bottomTab === 'pinout' ? (editingPinout ? 'h-[244px]' : 'h-[208px]') : 'h-[168px]'
+        }`}
+      >
         {/* Dock Tab Bar */}
         <div className="flex items-center justify-between gap-2 px-2.5 py-1 bg-[#0f181c] border-b border-white/10 shrink-0">
           <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={() => setBottomTab('output')}
-              className={`px-2 py-0.5 rounded text-[10px] font-mono font-medium transition-colors cursor-pointer ${
+              className={`flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono font-medium transition-colors cursor-pointer ${
                 bottomTab === 'output'
                   ? 'bg-[#00979D]/25 text-[#5eead4] border border-[#00979D]/45'
                   : 'text-slate-400 hover:text-white border border-transparent'
               }`}
             >
-              Output
+              <span>Output</span>
+              {diagnostics.length > 0 && (
+                <span className="text-[9px] font-semibold text-rose-400">({diagnostics.length})</span>
+              )}
             </button>
             <button
               type="button"
@@ -679,20 +842,22 @@ export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
               className={
                 running
                   ? 'text-emerald-400'
-                  : arduinoStatus?.phase === 'error'
+                  : arduinoStatus?.phase === 'error' || compileOk === false
                     ? 'text-rose-400'
                     : 'text-slate-500'
               }
             >
               {uploading
                 ? 'Flashing...'
-                : running
-                  ? `RUN ${((arduinoStatus?.elapsedMs ?? 0) / 1000).toFixed(1)}s`
-                  : compileOk === false
-                    ? 'Compile Error'
-                    : hasUploaded
-                      ? 'Paused'
-                      : 'Ready'}
+                : arduinoStatus?.phase === 'error'
+                  ? 'Runtime Error'
+                  : running
+                    ? `RUN ${((arduinoStatus?.elapsedMs ?? 0) / 1000).toFixed(1)}s`
+                    : compileOk === false
+                      ? 'Compile Error'
+                      : hasUploaded
+                        ? 'Paused'
+                        : 'Ready'}
             </span>
           </div>
         </div>
@@ -701,20 +866,44 @@ export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
         <div className="flex-1 min-h-0 overflow-y-auto cyprox-scroll p-2 font-mono text-[10.5px] leading-relaxed">
           {bottomTab === 'output' && (
             <div className="space-y-0.5" data-testid="arduino-compile-output">
-              {compileLogs.map((line, i) => (
-                <div
-                  key={i}
-                  className={
-                    line.includes('error') || line.includes('exit status 1')
-                      ? 'text-rose-400'
-                      : line.includes('Done uploading') || line.includes('Sketch uses')
-                        ? 'text-emerald-300'
-                        : 'text-slate-400'
-                  }
-                >
-                  {line}
-                </div>
-              ))}
+              {compileLogs.map((line, i) => {
+                const lineMatch = /:(\d+):\s*(?:error|warning):/.exec(line);
+                const targetLine = lineMatch ? Number(lineMatch[1]) : null;
+                const isError =
+                  line.includes(': error:') ||
+                  line.includes('exit status 1') ||
+                  line.startsWith('Compilation error:');
+                const isWarning = line.includes(': warning:');
+                const isSuccess =
+                  line.includes('Done uploading') || line.includes('Sketch uses');
+                const cls = isError
+                  ? 'text-rose-400'
+                  : isWarning
+                    ? 'text-amber-300'
+                    : isSuccess
+                      ? 'text-emerald-300'
+                      : 'text-slate-400';
+
+                if (targetLine !== null) {
+                  return (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => jumpToLine(targetLine)}
+                      title={`Lompat ke baris ${targetLine}`}
+                      className={`block w-full text-left hover:underline cursor-pointer ${cls}`}
+                    >
+                      {line}
+                    </button>
+                  );
+                }
+
+                return (
+                  <div key={i} className={cls}>
+                    {line}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -739,36 +928,228 @@ export const ArduinoIdePanel: React.FC<ArduinoIdePanelProps> = ({
           )}
 
           {bottomTab === 'pinout' && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1" data-testid="arduino-pinout-table">
-              {PINOUT_ROWS.map((row) => {
-                const dig = arduinoStatus?.pins.digital[row.pinNum] ?? 0;
-                const pwm = arduinoStatus?.pins.pwm[row.pinNum];
-                const isHigh = pwm !== null && pwm !== undefined ? pwm > 0 : dig === 1;
-                return (
-                  <div
-                    key={row.nanoPin}
-                    className="flex items-center justify-between gap-1.5 rounded bg-[#0d171b] border border-white/10 px-2 py-0.5 text-[9.5px]"
+            <div className="space-y-1.5" data-testid="arduino-pinout-table">
+              {/* Compact Wiring Mode Toolbar */}
+              <div className="flex items-center justify-between gap-2 pb-1 border-b border-white/10">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${
+                      isCustomPinout
+                        ? 'bg-amber-500/15 border-amber-400/40 text-amber-300'
+                        : 'bg-[#00979D]/15 border-[#00979D]/40 text-[#5eead4]'
+                    }`}
                   >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className="h-2 w-2 rounded-full shrink-0"
-                        style={{ backgroundColor: row.wire }}
-                      />
-                      <span className="text-slate-200 font-semibold whitespace-nowrap">
-                        {row.nanoPin}
-                      </span>
-                      <span className="text-slate-500 truncate">→ {row.target}</span>
-                    </div>
-                    <span
-                      className={`text-[9.5px] font-semibold tabular-nums shrink-0 ${
-                        isHigh ? 'text-emerald-300' : 'text-slate-500'
+                    {isCustomPinout ? 'Custom Wiring' : 'Default Wiring'}
+                  </span>
+                </div>
+
+                {!editingPinout ? (
+                  <button
+                    type="button"
+                    onClick={openPinoutEditor}
+                    data-testid="edit-pinout-btn"
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#121d21] border border-white/15 text-[9.5px] text-slate-200 hover:border-[#00979D]/60 hover:text-[#5eead4] transition-colors cursor-pointer"
+                  >
+                    <SlidersHorizontal className="h-2.5 w-2.5" />
+                    <span>Custom Pin</span>
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setDraftPinout({ ...DEFAULT_ARDUINO_PINOUT })}
+                      data-testid="reset-pinout-default-btn"
+                      title="Kembalikan ke wiring default"
+                      className="px-1.5 py-0.5 rounded bg-[#121d21] border border-white/15 text-[9.5px] text-slate-300 hover:text-white hover:border-white/30 transition-colors cursor-pointer"
+                    >
+                      Default
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingPinout(false)}
+                      className="px-1.5 py-0.5 rounded bg-[#121d21] border border-white/15 text-[9.5px] text-slate-400 hover:text-white transition-colors cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={applyDraftPinout}
+                      disabled={!draftValidation.valid}
+                      data-testid="apply-pinout-btn"
+                      className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-semibold transition-colors ${
+                        draftValidation.valid
+                          ? 'bg-[#00979D] border-[#2dd4bf] text-slate-950 hover:bg-[#00b5bd] cursor-pointer'
+                          : 'bg-rose-500/15 border-rose-400/30 text-rose-300/70 cursor-not-allowed'
                       }`}
                     >
-                      {pwm !== null && pwm !== undefined ? `PWM:${pwm}` : dig ? 'HIGH' : 'LOW'}
-                    </span>
+                      <Check className="h-2.5 w-2.5 stroke-[2.6]" />
+                      <span>Apply</span>
+                    </button>
                   </div>
-                );
-              })}
+                )}
+              </div>
+
+              {!editingPinout ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+                  {pinoutRows.map((row) => {
+                    const dig = arduinoStatus?.pins.digital[row.pinNum] ?? 0;
+                    const pwm = arduinoStatus?.pins.pwm[row.pinNum];
+                    const isHigh = pwm !== null && pwm !== undefined ? pwm > 0 : dig === 1;
+                    return (
+                      <div
+                        key={row.target}
+                        className="flex items-center justify-between gap-1.5 rounded bg-[#0d171b] border border-white/10 px-2 py-0.5 text-[9.5px]"
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className="h-2 w-2 rounded-full shrink-0"
+                            style={{ backgroundColor: row.wire }}
+                          />
+                          <span className="text-slate-200 font-semibold whitespace-nowrap">
+                            {row.nanoPin}
+                          </span>
+                          <span className="text-slate-500 truncate">→ {row.target}</span>
+                        </div>
+                        <span
+                          className={`text-[9.5px] font-semibold tabular-nums shrink-0 ${
+                            isHigh ? 'text-emerald-300' : 'text-slate-500'
+                          }`}
+                        >
+                          {pwm !== null && pwm !== undefined ? `PWM:${pwm}` : dig ? 'HIGH' : 'LOW'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+                    {SINGLE_PIN_EDIT_FIELDS.map((field) => {
+                      const hasConflict = draftValidation.duplicateKeys.has(field.key);
+                      const isNonPwmEnable =
+                        (field.key === 'ENA' || field.key === 'ENB') &&
+                        ![3, 5, 6, 9, 10, 11].includes(draftPinout[field.key]);
+                      return (
+                        <label
+                          key={field.key}
+                          className={`flex items-center justify-between gap-1 rounded border px-1.5 py-0.5 text-[9.5px] ${
+                            hasConflict
+                              ? 'bg-rose-500/15 border-rose-400/60'
+                              : isNonPwmEnable
+                                ? 'bg-amber-500/10 border-amber-400/45'
+                                : 'bg-[#0d171b] border-white/10'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0 truncate text-slate-200">
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0"
+                              style={{ backgroundColor: field.wire }}
+                            />
+                            <span className="truncate">{field.target}</span>
+                          </span>
+                          <select
+                            aria-label={`Pin ${field.target}`}
+                            data-testid={`pin-select-${field.key}`}
+                            value={draftPinout[field.key]}
+                            onChange={(e) =>
+                              setDraftPinout((prev) => ({
+                                ...prev,
+                                [field.key]: Number(e.target.value),
+                              }))
+                            }
+                            className="w-[92px] rounded bg-[#081014] border border-white/15 px-1 py-0 text-[9.5px] font-mono text-[#5eead4] focus:outline-none focus:border-[#00979D] cursor-pointer shrink-0"
+                          >
+                            {AVAILABLE_NANO_PINS.map((opt) => (
+                              <option key={opt.value} value={opt.value} className="bg-[#0e1518] text-slate-100">
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      );
+                    })}
+
+                    {SENSOR_PAIR_EDIT_FIELDS.map((pair) => {
+                      const trigConflict = draftValidation.duplicateKeys.has(pair.trigKey);
+                      const echoConflict = draftValidation.duplicateKeys.has(pair.echoKey);
+                      return (
+                        <div
+                          key={pair.label}
+                          className={`flex items-center justify-between gap-1 rounded border px-1.5 py-0.5 text-[9.5px] ${
+                            trigConflict || echoConflict
+                              ? 'bg-rose-500/15 border-rose-400/60'
+                              : 'bg-[#0d171b] border-white/10'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0 truncate text-slate-200">
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0"
+                              style={{ backgroundColor: pair.wire }}
+                            />
+                            <span className="truncate">{pair.label}</span>
+                          </span>
+                          <span className="flex items-center gap-0.5 shrink-0">
+                            <select
+                              aria-label={`Pin ${pair.label} Trig`}
+                              data-testid={`pin-select-${pair.trigKey}`}
+                              value={draftPinout[pair.trigKey]}
+                              onChange={(e) =>
+                                setDraftPinout((prev) => ({
+                                  ...prev,
+                                  [pair.trigKey]: Number(e.target.value),
+                                }))
+                              }
+                              className={`rounded bg-[#081014] border px-0.5 py-0 text-[9px] font-mono text-[#5eead4] focus:outline-none focus:border-[#00979D] cursor-pointer ${
+                                trigConflict ? 'border-rose-400 text-rose-300' : 'border-white/15'
+                              }`}
+                            >
+                              {AVAILABLE_NANO_PINS.map((opt) => (
+                                <option key={opt.value} value={opt.value} className="bg-[#0e1518] text-slate-100">
+                                  T:{opt.shortLabel}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              aria-label={`Pin ${pair.label} Echo`}
+                              data-testid={`pin-select-${pair.echoKey}`}
+                              value={draftPinout[pair.echoKey]}
+                              onChange={(e) =>
+                                setDraftPinout((prev) => ({
+                                  ...prev,
+                                  [pair.echoKey]: Number(e.target.value),
+                                }))
+                              }
+                              className={`rounded bg-[#081014] border px-0.5 py-0 text-[9px] font-mono text-[#5eead4] focus:outline-none focus:border-[#00979D] cursor-pointer ${
+                                echoConflict ? 'border-rose-400 text-rose-300' : 'border-white/15'
+                              }`}
+                            >
+                              {AVAILABLE_NANO_PINS.map((opt) => (
+                                <option key={opt.value} value={opt.value} className="bg-[#0e1518] text-slate-100">
+                                  E:{opt.shortLabel}
+                                </option>
+                              ))}
+                            </select>
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {draftValidation.errors.length > 0 && (
+                    <div
+                      data-testid="pinout-validation-error"
+                      className="text-[9.5px] text-rose-400 leading-snug"
+                    >
+                      {draftValidation.errors.join(' · ')}
+                    </div>
+                  )}
+                  {draftValidation.errors.length === 0 && draftValidation.warnings.length > 0 && (
+                    <div className="text-[9.5px] text-amber-300 leading-snug">
+                      Catatan: {draftValidation.warnings.join(' · ')}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

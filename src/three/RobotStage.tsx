@@ -26,7 +26,7 @@ import {
   type ArduinoRuntime,
   type SerialEntry,
 } from '../sim/arduinoEngine';
-import { ARDUINO_PINOUT } from '../sim/arduinoSketches';
+import type { ArduinoPinoutConfig } from '../sim/arduinoSketches';
 import type {
   ControlMode,
   L298NState,
@@ -68,6 +68,7 @@ export interface SimulationCommandRef {
   autoOrbit?: boolean;
   arduinoRuntime: ArduinoRuntime | null;
   arduinoRunning: boolean;
+  arduinoPinout: ArduinoPinoutConfig;
 }
 
 export interface ArduinoUiStatus {
@@ -771,7 +772,7 @@ export const RobotStage: React.FC<RobotStageProps> = ({
           rt.rxPulseMs = Math.max(0, rt.rxPulseMs - dt * 1000);
         }
         if (rt && cmd.arduinoRunning) {
-          overrideL298n = computeL298NFromArduinoPins(rt.pins);
+          overrideL298n = computeL298NFromArduinoPins(rt.pins, cmd.arduinoPinout);
           pwmLeft = overrideL298n.leftSignedPwm;
           pwmRight = overrideL298n.rightSignedPwm;
         } else {
@@ -914,7 +915,7 @@ export const RobotStage: React.FC<RobotStageProps> = ({
       // Update Arduino Nano SMD LEDs (L/D13, TX, RX)
       const nanoRt = cmd.arduinoRuntime;
       if (nanoRt && cmd.controlMode === 'rnd') {
-        robot.nanoLedL.color.setHex(nanoRt.pins.digital[ARDUINO_PINOUT.LED_BUILTIN] ? 0xfacc15 : 0x334155);
+        robot.nanoLedL.color.setHex(nanoRt.pins.digital[cmd.arduinoPinout.LED_BUILTIN] ? 0xfacc15 : 0x334155);
         robot.nanoLedTx.color.setHex(nanoRt.txPulseMs > 0 ? 0xf59e0b : 0x334155);
         robot.nanoLedRx.color.setHex(nanoRt.rxPulseMs > 0 ? 0x22d3ee : 0x334155);
       } else {

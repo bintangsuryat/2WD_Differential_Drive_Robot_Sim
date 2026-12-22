@@ -2,7 +2,28 @@
  * Realistic Arduino Nano (ATmega328P) pinout mapping for BeanBot 3D
  * Matches physical Dupont jumper wires modeled in src/three/buildRobotModel.ts
  */
-export const ARDUINO_PINOUT = {
+export interface ArduinoPinoutConfig {
+  // L298N Dual H-Bridge Motor Driver
+  ENA: number;
+  IN1: number;
+  IN2: number;
+  ENB: number;
+  IN3: number;
+  IN4: number;
+
+  // 3x HC-SR04 Ultrasonic Sensors
+  TRIG_LEFT: number;
+  ECHO_LEFT: number;
+  TRIG_FRONT: number;
+  ECHO_FRONT: number;
+  TRIG_RIGHT: number;
+  ECHO_RIGHT: number;
+
+  // Built-in Board LED
+  LED_BUILTIN: number;
+}
+
+export const DEFAULT_ARDUINO_PINOUT: ArduinoPinoutConfig = {
   // L298N Dual H-Bridge Motor Driver
   ENA: 5,  // D5 (Timer0 PWM ~) -> Left Motor Speed
   IN1: 7,  // D7                -> Left Motor Dir A (HIGH = Maju/FWD)
@@ -21,9 +42,222 @@ export const ARDUINO_PINOUT = {
 
   // Built-in Board LED
   LED_BUILTIN: 13, // D13
-} as const;
+};
+
+export const ARDUINO_PINOUT = DEFAULT_ARDUINO_PINOUT;
 
 export const ARDUINO_PWM_PINS = new Set<number>([3, 5, 6, 9, 10, 11]);
+
+export const ARDUINO_PINOUT_KEYS: ReadonlyArray<keyof ArduinoPinoutConfig> = [
+  'ENA',
+  'IN1',
+  'IN2',
+  'ENB',
+  'IN3',
+  'IN4',
+  'LED_BUILTIN',
+  'TRIG_LEFT',
+  'ECHO_LEFT',
+  'TRIG_FRONT',
+  'ECHO_FRONT',
+  'TRIG_RIGHT',
+  'ECHO_RIGHT',
+];
+
+export const PINOUT_LABELS: Record<keyof ArduinoPinoutConfig, string> = {
+  ENA: 'L298N ENA',
+  IN1: 'L298N IN1',
+  IN2: 'L298N IN2',
+  ENB: 'L298N ENB',
+  IN3: 'L298N IN3',
+  IN4: 'L298N IN4',
+  LED_BUILTIN: 'Board LED',
+  TRIG_LEFT: 'Left Trig',
+  ECHO_LEFT: 'Left Echo',
+  TRIG_FRONT: 'Front Trig',
+  ECHO_FRONT: 'Front Echo',
+  TRIG_RIGHT: 'Right Trig',
+  ECHO_RIGHT: 'Right Echo',
+};
+
+export interface NanoPinOption {
+  value: number;
+  shortLabel: string;
+  label: string;
+  isPwm: boolean;
+}
+
+/** Valid general-purpose GPIO pins on Arduino Nano (excludes D0/D1 UART and A6/A7 analog-only). */
+export const AVAILABLE_NANO_PINS: NanoPinOption[] = [
+  2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+].map((p) => {
+  const isPwm = ARDUINO_PWM_PINS.has(p);
+  const shortLabel = p >= 14 ? `A${p - 14}` : `D${p}`;
+  const label = isPwm ? `${shortLabel} (~PWM)` : p === 13 ? `${shortLabel} (LED)` : shortLabel;
+  return { value: p, shortLabel, label, isPwm };
+});
+
+export function formatNanoPinShort(pin: number): string {
+  if (pin >= 14 && pin <= 21) return `A${pin - 14}`;
+  return `D${pin}`;
+}
+
+export function formatNanoPinLabel(pin: number): string {
+  const base = formatNanoPinShort(pin);
+  if (ARDUINO_PWM_PINS.has(pin)) return `${base} (~PWM)`;
+  if (pin === 13) return `${base} (LED)`;
+  return base;
+}
+
+export function formatNanoPinCode(pin: number): string {
+  if (pin >= 14 && pin <= 21) return `A${pin - 14}`;
+  return String(pin);
+}
+
+export function isSamePinout(a: ArduinoPinoutConfig, b: ArduinoPinoutConfig): boolean {
+  return ARDUINO_PINOUT_KEYS.every((k) => a[k] === b[k]);
+}
+
+export interface PinoutValidationResult {
+  valid: boolean;
+  duplicateKeys: Set<keyof ArduinoPinoutConfig>;
+  errors: string[];
+  warnings: string[];
+}
+
+export function validatePinoutConfig(config: ArduinoPinoutConfig): PinoutValidationResult {
+  const ownersByPin = new Map<number, Array<keyof ArduinoPinoutConfig>>();
+  for (const key of ARDUINO_PINOUT_KEYS) {
+    const pin = config[key];
+    const list = ownersByPin.get(pin) ?? [];
+    list.push(key);
+    ownersByPin.set(pin, list);
+  }
+
+  const duplicateKeys = new Set<keyof ArduinoPinoutConfig>();
+  const errors: string[] = [];
+  for (const [pin, keys] of ownersByPin.entries()) {
+    if (keys.length > 1) {
+      keys.forEach((k) => duplicateKeys.add(k));
+      const names = keys.map((k) => PINOUT_LABELS[k]).join(' & ');
+      errors.push(`Bentrok pin ${formatNanoPinShort(pin)}: ${names}`);
+    }
+  }
+
+  const warnings: string[] = [];
+  if (!ARDUINO_PWM_PINS.has(config.ENA)) {
+    warnings.push(`ENA di ${formatNanoPinShort(config.ENA)} bukan pin PWM (~)`);
+  }
+  if (!ARDUINO_PWM_PINS.has(config.ENB)) {
+    warnings.push(`ENB di ${formatNanoPinShort(config.ENB)} bukan pin PWM (~)`);
+  }
+
+  return {
+    valid: errors.length === 0,
+    duplicateKeys,
+    errors,
+    warnings,
+  };
+}
+
+const DEFINE_KEY_MAP: Array<[string, keyof ArduinoPinoutConfig]> = [
+  ['ENA', 'ENA'],
+  ['IN1', 'IN1'],
+  ['IN2', 'IN2'],
+  ['ENB', 'ENB'],
+  ['IN3', 'IN3'],
+  ['IN4', 'IN4'],
+  ['LED', 'LED_BUILTIN'],
+  ['TRIG_L', 'TRIG_LEFT'],
+  ['ECHO_L', 'ECHO_LEFT'],
+  ['TRIG_F', 'TRIG_FRONT'],
+  ['ECHO_F', 'ECHO_FRONT'],
+  ['TRIG_R', 'TRIG_RIGHT'],
+  ['ECHO_R', 'ECHO_RIGHT'],
+];
+
+/**
+ * Rewrites pin #define directives and wiring header comments so sketches automatically
+ * reflect the user's applied Arduino Nano pin wiring.
+ */
+export function rewriteSketchPinDefines(code: string, pinout: ArduinoPinoutConfig): string {
+  const byMacro = new Map<string, keyof ArduinoPinoutConfig>(DEFINE_KEY_MAP);
+  const lines = code.split('\n');
+
+  const updated = lines.map((line) => {
+    const defMatch = /^(\s*#define\s+)([A-Za-z_]\w*)(\s+)([^\s/]+)(.*)$/.exec(line);
+    if (defMatch) {
+      const [, prefix, macro, space, _oldVal, rest] = defMatch;
+      const cfgKey = byMacro.get(macro);
+      if (cfgKey) {
+        const nextVal = formatNanoPinCode(pinout[cfgKey]);
+        let nextRest = rest;
+        if (macro === 'ENA' || macro === 'ENB') {
+          const hasPwm = ARDUINO_PWM_PINS.has(pinout[cfgKey]);
+          nextRest = nextRest.replace(/\(Timer\d PWM ~\)/g, hasPwm ? '(PWM ~)' : '(Non-PWM)');
+          nextRest = nextRest.replace(/\(PWM ~\)/g, hasPwm ? '(PWM ~)' : '(Non-PWM)');
+        }
+        return `${prefix}${macro}${space}${nextVal}${nextRest}`;
+      }
+    }
+
+    if (line.includes('// Wiring: Left(')) {
+      return `// Wiring: Left(${formatNanoPinShort(pinout.TRIG_LEFT)}/${formatNanoPinShort(pinout.ECHO_LEFT)}), Front(${formatNanoPinShort(pinout.TRIG_FRONT)}/${formatNanoPinShort(pinout.ECHO_FRONT)}), Right(${formatNanoPinShort(pinout.TRIG_RIGHT)}/${formatNanoPinShort(pinout.ECHO_RIGHT)})`;
+    }
+
+    if (line.includes('PWM Speed Ramp Test (ENA=')) {
+      return `// BeanBot 3D — PWM Speed Ramp Test (ENA=${formatNanoPinShort(pinout.ENA)}, ENB=${formatNanoPinShort(pinout.ENB)})`;
+    }
+
+    return line;
+  });
+
+  return updated.join('\n');
+}
+
+export const CUSTOM_PINOUT_STORAGE_KEY = 'beanbot_arduino_pinout_v1';
+
+export function loadPinoutFromStorage(): ArduinoPinoutConfig {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return { ...DEFAULT_ARDUINO_PINOUT };
+    }
+    const raw = window.localStorage.getItem(CUSTOM_PINOUT_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_ARDUINO_PINOUT };
+    const parsed = JSON.parse(raw) as Partial<ArduinoPinoutConfig>;
+    const candidate: ArduinoPinoutConfig = { ...DEFAULT_ARDUINO_PINOUT };
+    for (const key of ARDUINO_PINOUT_KEYS) {
+      const val = parsed[key];
+      if (typeof val === 'number' && Number.isInteger(val) && val >= 2 && val <= 19) {
+        candidate[key] = val;
+      }
+    }
+    return validatePinoutConfig(candidate).valid ? candidate : { ...DEFAULT_ARDUINO_PINOUT };
+  } catch {
+    return { ...DEFAULT_ARDUINO_PINOUT };
+  }
+}
+
+export function savePinoutToStorage(config: ArduinoPinoutConfig): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(CUSTOM_PINOUT_STORAGE_KEY, JSON.stringify(config));
+  } catch {
+    // ignore storage quota / privacy errors
+  }
+}
+
+export function getPresetWithPinout(
+  preset: ArduinoSketchPreset,
+  pinout: ArduinoPinoutConfig,
+): ArduinoSketchPreset {
+  const code = rewriteSketchPinDefines(preset.code, pinout);
+  let description = preset.description;
+  if (!isSamePinout(pinout, DEFAULT_ARDUINO_PINOUT)) {
+    description = `${preset.description} (Custom wiring aktif: ENA=${formatNanoPinShort(pinout.ENA)}, IN1=${formatNanoPinShort(pinout.IN1)}, IN2=${formatNanoPinShort(pinout.IN2)}, ENB=${formatNanoPinShort(pinout.ENB)}, IN3=${formatNanoPinShort(pinout.IN3)}, IN4=${formatNanoPinShort(pinout.IN4)}).`;
+  }
+  return { ...preset, code, description };
+}
 
 export interface ArduinoSketchPreset {
   id: string;
